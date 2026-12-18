@@ -8,3 +8,5 @@
 - `agent-ws doctor` verifies with `ssh -o BatchMode=yes -o ConnectTimeout=5 <host> test -d <workdir>`.
 
 Config: `host` (name or alias), `workdir` (remote checkout of the repo).
+
+Cost caps gate the `--estimated-cost-cents` upper bound when a run is reserved; they cannot limit or guarantee what the host's provider actually bills. Set a budget at the provider too.

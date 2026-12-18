@@ -141,7 +141,7 @@ function requirements(m) {
     <li><strong>Runs:</strong> ${m.runner === "managed" ? "Worker calls the provider's HTTP API" : h`local runner: <code>agent-ws run</code> on your device`}</li>
     <li><strong>Target:</strong> ${target.length ? h`${target.map((f, i) => h`${i ? ", " : ""}<code>${f.key}</code>`)} (an existing one; agent-ws never creates it)` : "this device's repository"}</li>
     <li><strong>Needs:</strong> ${m.needs_secret ? h`Worker secret named by <em>Secret name</em> (<code>sv push cf</code>); the key never enters D1` : m.id === "colab" ? h`Colab CLI on the device; profile <code>~/.agent-ws/colab/&lt;account-id&gt;/</code>, token <code>…/gcloud/application_default_credentials.json</code>` : m.id === "ssh" ? h`<code>ssh -o BatchMode=yes</code> to the host from the device` : "git and agent-ws on the device"}</li>
-    <li><strong>Cost:</strong> ${m.cost_model === "free" ? "no provider bill (counted as $0)" : m.paid ? h`paid: needs <code>--allow-paid</code>; with a cap, each run reserves <code>--estimated-cost-cents</code> (≥1) and is refused without it` : h`not reported (spend <em>unknown</em>); with a cap, each run needs <code>--estimated-cost-cents</code>`}</li>
+    <li><strong>Cost:</strong> ${m.cost_model === "free" ? "no provider bill (counted as $0)" : m.paid ? h`paid: needs <code>--allow-paid</code>; with a cap, each run reserves <code>--estimated-cost-cents</code> (≥1) and is refused without it. The cap gates estimates, not what the provider actually bills` : h`not reported (spend <em>unknown</em>); with a cap, each run needs <code>--estimated-cost-cents</code>. The cap gates estimates, not actual charges`}</li>
   </ul>`;
 }
 
@@ -312,6 +312,7 @@ async function usageView() {
   const rows = await api("GET", "/usage");
   render(main, h`<h1>Usage</h1><p class="muted"><em>unknown</em> means the provider does not report spend; it is not $0.</p>
     <p class="muted">Reserved = cost bounds held by running jobs. A job starts only if spent + reserved + its bound fits the cap.</p>
+    <p class="warn" data-cap-note>A cap gates <em>estimated upper bounds</em> when a job is reserved. It cannot limit or guarantee what a provider actually bills; set a budget at the provider too.</p>
     <table class="cards"><thead><tr><th>Account</th><th>Jobs (24h)</th><th>Active</th><th>Spent</th><th>Reserved</th><th>Cap</th></tr></thead><tbody>
     ${rows.map((u) => h`<tr><td data-label="Account">${u.provider_id}/${u.name}</td><td data-label="Jobs (24h)">${u.jobs_24h}</td><td data-label="Active">${u.active}</td>
       <td data-label="Spent">${money(u.spent_cents)}</td><td data-label="Reserved">${money(u.reserved_cents ?? 0)}</td><td data-label="Cap">${u.cost_cap_cents == null ? "none" : money(u.cost_cap_cents)}</td></tr>`)}

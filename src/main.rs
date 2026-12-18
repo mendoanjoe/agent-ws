@@ -37,7 +37,7 @@ description: Create, checkpoint, sync, inspect, land, and clean up isolated copy
   - `agent-ws doctor --json` (config, device sign-in, reachability, each provider account)
   - `agent-ws list --cloud --json` (provider catalog and named accounts; `spent_cents: null` = unknown, not 0)
   - `agent-ws run [--provider P] [--account A] [--repo github.com/o/r] [--workspace W] [--estimated-cost-cents N] --json -- <cmd>` (stdout is exactly the task JSON, command output goes to stderr; exit code is the command's, 130 if the task was cancelled)
-  - Paid providers need `--allow-paid`; nothing falls back to a paid account on its own. An account with a cost cap needs `--estimated-cost-cents` (reserved before the run).
+  - Paid providers need `--allow-paid`; nothing falls back to a paid account on its own. An account with a cost cap needs `--estimated-cost-cents` (reserved before the run); the cap gates these estimates, it cannot limit what the provider actually bills.
   - `agent-ws cancel <TASK_ID> --json`
   - Sign-in is the user's job (`agent-ws login`, or `sv run -- agent-ws ...` with `AGENT_WS_API_KEY`). Never print or store the key.
 - **JSON errors**:

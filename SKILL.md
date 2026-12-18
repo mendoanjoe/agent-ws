@@ -26,6 +26,8 @@ Rules:
 
 - Never pass `--allow-paid` unless the user asked for a paid provider in this task.
 - Take `--estimated-cost-cents` from the user; never invent a bound to get past `COST_UNKNOWN`.
+- A cost cap only gates estimated upper bounds when a run is reserved; it does not limit what a
+  provider actually bills. Never tell the user a cap guarantees their spend.
 - On `FORBIDDEN` (`REPO_NOT_ALLOWED`, `PAID_NOT_ALLOWED`) or `LIMIT_EXCEEDED`, report it; do not retry on another provider.
 - On `UNAUTHORIZED`, ask the user to run `agent-ws login`. Never print, echo or store a device key.
 - Secrets come from `sv` (`sv run -- agent-ws ...` sets `AGENT_WS_API_KEY`).

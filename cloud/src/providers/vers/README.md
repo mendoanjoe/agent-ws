@@ -11,3 +11,5 @@
 
 Setup: `sv set VERS_KEY_<ACCOUNT> -e production && sv push cf -e production`, set `secret_ref` and
 `computer_id`, press Verify. Runs need `agent-ws run --allow-paid`.
+
+Cost caps gate the `--estimated-cost-cents` upper bound when a run is reserved; they cannot limit or guarantee what Vers actually bills. Set a budget at the provider too.

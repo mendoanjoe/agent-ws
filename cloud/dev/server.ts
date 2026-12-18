@@ -11,7 +11,8 @@ import { openD1 } from "./d1.ts";
 const DASH = new URL("../../dashboard/", import.meta.url).pathname;
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 
-export function serve(port = Number(process.env.PORT ?? 8787), file = process.env.DB_FILE ?? ".dev/agent-ws.db") {
+/** `fetcher` replaces outbound provider calls (ui-check passes a stub; nothing leaves the machine). */
+export function serve(port = Number(process.env.PORT ?? 8787), file = process.env.DB_FILE ?? ".dev/agent-ws.db", fetcher: typeof fetch = fetch) {
   if (file !== ":memory:") mkdirSync(join(file, ".."), { recursive: true });
   const env = { ...process.env, DB: openD1(file) };
   const server = createServer(async (req, res) => {
@@ -22,6 +23,7 @@ export function serve(port = Number(process.env.PORT ?? 8787), file = process.en
       const r = await handle(
         new Request(url, { method: req.method, headers: req.headers as Record<string, string>, body: chunks.length ? Buffer.concat(chunks) : undefined }),
         env as never,
+        fetcher,
       );
       res.writeHead(r.status, Object.fromEntries(r.headers));
       res.end(Buffer.from(await r.arrayBuffer()));

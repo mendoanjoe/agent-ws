@@ -10,3 +10,5 @@
 
 Setup: `sv set FREESTYLE_KEY_<ACCOUNT> -e production && sv push cf -e production`, set `secret_ref` and `vm_id`,
 press Verify. Runs need `agent-ws run --allow-paid`.
+
+Cost caps gate the `--estimated-cost-cents` upper bound when a run is reserved; they cannot limit or guarantee what Freestyle actually bills. Set a budget at the provider too.

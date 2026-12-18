@@ -14,7 +14,12 @@ const OUT = process.argv[2] ?? join(tmpdir(), "agent-ws-ui");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 process.env.BOOTSTRAP_TOKEN = "ui-bootstrap";
-const server = await serve(0, ":memory:");
+// A Worker "secret" for one Boat account, and a stub for every outbound provider call:
+// it answers 401 so that account lands in `error`. Nothing is sent over the network.
+process.env.BOAT_KEY_UICHECK = "stub-value-not-a-key";
+const outbound: string[] = [];
+const stub = (async (u: string | URL) => (outbound.push(String(u)), Response.json({ ok: false, error: "unauthorized" }, { status: 401 }))) as typeof fetch;
+const server = await serve(0, ":memory:", stub);
 const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
 // ---- seed through the API ----
@@ -43,6 +48,9 @@ await api("POST", `/accounts/${byName("laptop").id}/runner-check`, { ok: true, d
 await api("POST", `/accounts/${byName("buildbox-with-a-long-name").id}/runner-check`, { ok: true, detail: "ssh buildbox.internal.example works and /srv/checkouts/web exists" }, dev.key);
 for (const a of accounts.filter((a: any) => a.provider_id === "vers")) await api("POST", `/accounts/${a.id}/verify`, {});
 await api("PATCH", `/accounts/${byName("vers-personal").id}`, { enabled: false });
+const boat = await api("POST", "/accounts", { provider_id: "boat", name: "boat-revoked", secret_ref: "BOAT_KEY_UICHECK", config: { sandbox_id: "bx_uicheck" }, repo_allowlist: allow });
+assert.equal((await api("POST", `/accounts/${boat.id}/verify`, {})).status, "error");
+assert.deepEqual(outbound, ["https://boat.dev/api/v1/sandboxes/bx_uicheck"], "only the stubbed read-only verify call");
 const t1 = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "fix-login", provider: "local", command: ["npm", "test", "--", "--grep", "login"] }, dev.key);
 await api("POST", `/tasks/${t1.task.id}/result`, { exit_code: 0, output_tail: "  42 passing (3s)\n", cost_cents: 0 }, dev.key);
 await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "refactor-api", provider: "local", command: ["cargo", "build"] }, dev.key);
@@ -139,6 +147,15 @@ try {
     assert.equal(await state("laptop"), "ready");
     assert.equal(await state("buildbox-with-a-long-name"), "ready");
     assert.equal(await state("vers-personal"), "disabled");
+    assert.equal(await state("boat-revoked"), "error");
+    assert.match(await evaluate(`${row("boat-revoked")}.innerText`), /HTTP 401.*credentials rejected; reconnect with a new key/s);
+    assert.equal(await evaluate(`${row("boat-revoked")}.querySelector('[data-verify]').innerText`), "Reconnect");
+    assert.equal(await evaluate(`getComputedStyle(${row("boat-revoked")}.querySelector('.badge.error')).borderTopStyle`), "solid");
+    assert.match(await reqs("boat"), /The cap gates estimates, not what the provider actually bills/);
+    // The row the eye lands on: screenshot the error account on its own.
+    await evaluate(`${row("boat-revoked")}.scrollIntoView({ block: 'center' })`);
+    await sleep(100);
+    writeFileSync(join(OUT, `${vp.name}-account-error.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
     assert.equal(await state("vers-work"), "needs_setup");
     assert.match(await evaluate(`${row("vers-work")}.innerText`), /VERS_KEY_WORK/, "says which secret is missing");
     assert.match(await evaluate(`${row("vers-lab")}.innerText`), /missing: computer_id/);
@@ -147,7 +164,7 @@ try {
     assert.equal(await evaluate(`${row("buildbox-with-a-long-name")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $1.50 reserved · cap $20.00", "a capped account counts spend from $0");
     assert.equal(await evaluate(`${row("colab-research")}.querySelector('[data-cost]').innerText`), "unknown spent · $0.00 reserved · cap none", "uncapped paid spend is unknown, not $0");
     assert.equal(await evaluate(`${row("vers-work")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $0.00 reserved · cap $25.00");
-    report.push(`${vp.name}/accounts: requirements, readiness (ready/needs_setup/disabled), reserved vs cap: ok`);
+    report.push(`${vp.name}/accounts: requirements, readiness (ready/needs_setup/disabled/error), reserved vs cap: ok`);
     // Honest money: unknown spend renders as "unknown", free provider as $0.00, reserved shown.
     await evaluate(`location.hash = '#usage'`);
     await waitFor(`document.querySelector('#nav a.active')?.hash === '#usage'`);
@@ -156,6 +173,7 @@ try {
     assert.match(text, /unknown/);
     assert.match(text, /\$0\.00/);
     assert.match(text, /Reserved/);
+    assert.match(text, /A cap gates estimated upper bounds when a job is reserved\. It cannot limit or guarantee what a provider actually bills/);
     assert.match(text, /\$1\.50/);
     // One-time key modal.
     await evaluate(`location.hash = '#devices'`);

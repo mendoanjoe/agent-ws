@@ -94,6 +94,11 @@ not a code deploy.
   account never spills over to a paid one.
 - Spend `null` means unknown, never 0. Accounts created with a cost cap (and free
   providers) count spend from 0; an owner can reset it (`PATCH spent_cents`).
+- **What a cost cap is:** a gate on *estimated upper bounds at reservation time*. It
+  decides whether a run may start. It cannot limit or guarantee what a provider actually
+  bills: agent-ws never sees the provider's invoice, managed providers and Colab report no
+  per-task cost (the estimate is recorded instead), and a command can cost more than its
+  estimate. Set a budget or spending limit at the provider as well.
 - Cost caps are enforced atomically with the slot: one conditional `INSERT` takes the
   slot and reserves `estimated_cost_cents` only if
   `spent + reserved (active tasks) + estimate <= cap`. Two concurrent runs that each
@@ -110,6 +115,11 @@ not a code deploy.
   cannot be read is charged the estimate.
 - Cancel (`agent-ws cancel ID` or the dashboard) frees the slot; a running ssh/colab
   command sees it within ~2 s and is killed (`run` exits 130); a late result is rejected (`CANCELLED`).
+- Ctrl-C or SIGTERM during an ssh/colab `agent-ws run` stops the command's whole local
+  process group (TERM, then KILL after 2 s), cancels the task uncharged (10 s HTTP limit)
+  and exits 130; with `--json` stdout is the task plus `interrupted` and `note`. If the API
+  cannot be reached it says so: run `agent-ws cancel ID` later, or the 2 h lease expires
+  the task, uncharged.
 
 ## CLI output
 
