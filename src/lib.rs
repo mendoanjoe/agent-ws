@@ -13,6 +13,7 @@ compile_error!(
 );
 
 pub mod claude;
+pub mod cloud;
 pub mod config;
 pub mod fsutil;
 pub mod git;
@@ -77,6 +78,14 @@ pub enum ErrorCode {
     UnsupportedFs,
     GitError,
     Internal,
+    /// Cloud: not logged in, or the device key is wrong or revoked.
+    Unauthorized,
+    /// Cloud: scope, repo allowlist or paid-provider rule refused it.
+    Forbidden,
+    /// Cloud: concurrency, job, cost or rate limit reached.
+    LimitExceeded,
+    /// Cloud: the API or a provider cannot be reached.
+    Unavailable,
 }
 
 /// An error carrying an explicit [`ErrorCode`].
