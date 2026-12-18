@@ -72,6 +72,7 @@ test("no cost bound under a cap fails closed", async () => {
   const r = await run(null);
   assert.equal(r.status, 409);
   assert.equal(r.body.code, "COST_UNKNOWN");
+  assert.equal((await run(0)).body.code, "COST_UNKNOWN", "a 0 bound for a billed provider is refused");
   assert.equal((await account()).reserved_cents, 0);
 });
 
@@ -90,7 +91,7 @@ test("managed: success charges the bound when cost is unknown; provider failure 
   let fail = false;
   const o = await ownerApp({ FS_KEY: "fs-secret-value" }, async () => {
     if (fail) throw new TypeError("fetch failed");
-    return Response.json({ statusCode: 0, stdout: "ok\n", stderr: "" });
+    return Response.json({ state: "running", statusCode: 0, stdout: "ok\n", stderr: "" });
   });
   const d = await o.device("laptop");
   const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FS_KEY", config: { vm_id: "vm1" }, cost_cap_cents: 50, repo_allowlist: ["github.com/acme/*"] });

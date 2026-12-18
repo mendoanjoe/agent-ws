@@ -14,7 +14,7 @@ test("no raw secret in D1, later responses, or logs", async () => {
   for (const k of ["log", "error", "warn"] as const) console[k] = (...a: unknown[]) => logs.push(a.map(String).join(" "));
   try {
     const bodies: string[] = [];
-    const o = await ownerApp({ FS_KEY: PROVIDER_SECRET }, async () => Response.json({ exitCode: 0, stdout: "ok" }));
+    const o = await ownerApp({ FS_KEY: PROVIDER_SECRET }, async () => Response.json({ state: "running", statusCode: 0, stdout: "ok" }));
     const track = async (p: Promise<{ body: unknown }>) => (bodies.push(JSON.stringify((await p).body)), (await p).body as any);
 
     const d1 = await o.device("one");

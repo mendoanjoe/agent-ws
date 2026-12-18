@@ -1,22 +1,27 @@
 import { type Adapter, manifest, runnerVerify } from "../adapter.ts";
 
-// Colab has no official public API to run commands, so exec is off. Each named
-// account gets its own OAuth profile directory; nothing is shared between accounts.
+// Runs through the official Colab CLI on the device (https://github.com/googlecolab/google-colab-cli):
+// `colab sessions` gates the run, then `colab ssh -s NAME -- argv` on that existing session.
+// `colab ssh` creates a runtime when the session is missing, so the gate is what keeps it from
+// ever doing so. Each account gets its own HOME/config/gcloud ADC dir and a null keyring, so
+// OAuth tokens and sessions never cross accounts. Compute units can cost money: paid + metered.
 export const colab: Adapter = {
   manifest: manifest({
     id: "colab",
     name: "Colab",
     runner: "local",
-    paid: false,
-    cost_model: "unknown",
-    capabilities: { verify: true, exec: false, balance: false, usage: false },
+    paid: true,
+    cost_model: "metered",
+    capabilities: { verify: true, exec: true, balance: false, usage: true },
+    config_fields: [{ key: "session", label: "Existing Colab session name (`colab sessions`)", required: true }],
     setup: [
-      "Colab is signed in per account on the device; profiles live in ~/.agent-ws/colab/<account-id>/.",
-      "Sign in with that profile only (never a shared browser profile).",
-      "Run `agent-ws doctor` to check the profile. Running commands on Colab is not supported yet.",
+      "Install the Colab CLI on the device (`pipx install google-colab-cli`).",
+      "Sign in for this account only: `agent-ws doctor --provider colab --account <name>` prints the isolated gcloud ADC login command (profile ~/.agent-ws/colab/<account-id>/).",
+      "Start a runtime yourself in that profile, note its session name, and set config session to it. agent-ws refuses to run when the session is not listed; it never creates a runtime.",
+      "Compute units are billed by Google: runs need --allow-paid, and a cost cap needs --estimated-cost-cents.",
     ],
-    docs_url: "https://research.google.com/colaboratory/faq.html",
-    unverified: ["no official Colab execution API; exec stays disabled"],
+    docs_url: "https://github.com/googlecolab/google-colab-cli",
+    unverified: ["tested against a fake colab CLI only, not a live Google account", "`colab usage` output is shown as text; balance is not parsed"],
   }),
   verify: runnerVerify,
   runnerEnv: (accountId) => ({ AGENT_WS_COLAB_PROFILE: `colab/${accountId}` }),

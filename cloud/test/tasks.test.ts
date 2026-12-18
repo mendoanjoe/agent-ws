@@ -62,7 +62,7 @@ test("concurrent reservations never exceed max_concurrency", async () => {
 });
 
 test("overflow goes to the next account by priority, never to a paid one", async () => {
-  const o = await ownerApp({ FREESTYLE_KEY: "fs-test-secret-value" }, async () => Response.json({ exitCode: 0, stdout: "paid ran\n" }));
+  const o = await ownerApp({ FREESTYLE_KEY: "fs-test-secret-value" }, async () => Response.json({ state: "running", statusCode: 0, stdout: "paid ran\n" }));
   const d = await o.device("laptop");
   const first = await readyLocal(o, d.key, { priority: 1, max_concurrency: 1 });
   const second = await readyLocal(o, d.key, { priority: 2, max_concurrency: 1 });
@@ -158,13 +158,13 @@ test("expired leases do not block new reservations", async () => {
   assert.equal(active(o), 1);
 });
 
-test("unsupported and unverified accounts are never picked", async () => {
+test("unverified accounts are never picked", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await o.account({ provider_id: "colab", name: "colab-1", repo_allowlist: ["github.com/acme/*"] });
+  await o.account({ provider_id: "colab", name: "colab-1", config: { session: "s1" }, repo_allowlist: ["github.com/acme/*"] });
   await o.account({ provider_id: "local", name: "fresh", repo_allowlist: ["github.com/acme/*"] });
-  const r = await o.call("POST", "/tasks", { key: d.key, body: runReq() });
+  const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true }) });
   assert.equal(r.status, 409);
-  assert.match(r.body.error, /Colab cannot run commands/);
-  assert.match(r.body.error, /not ready \(unverified\)/);
+  assert.match(r.body.error, /colab-1.*not ready \(unverified\)/);
+  assert.match(r.body.error, /fresh.*not ready \(unverified\)/);
 });

@@ -49,20 +49,92 @@ export const missingSecret = (a: AccountCtx): Verification => ({
   balance_cents: null,
 });
 
-/** Authenticated GET that changes nothing and costs nothing: proves the key works. */
-export async function httpVerify(a: AccountCtx, url: string): Promise<Verification> {
-  if (!a.secret) return missingSecret(a);
+/** How a provider takes its key (from its official OpenAPI security scheme). */
+export type Auth = "bearer" | "x-api-key";
+
+/** Default per-command timeout, inside every provider's documented maximum. */
+export const EXEC_TIMEOUT_S = 300;
+
+const authHeader = (a: AccountCtx, auth: Auth): Record<string, string> =>
+  auth === "x-api-key" ? { "x-api-key": a.secret ?? "" } : { authorization: `Bearer ${a.secret ?? ""}` };
+
+/** Why an HTTP status failed, in words; never echoes the request (it holds the key). */
+async function why(res: Response, host: string): Promise<string> {
+  const b = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const code = [b.code, b.error, (b.error as Record<string, unknown>)?.code].find((v) => typeof v === "string") as string | undefined;
+  const hint: Record<number, string> = {
+    401: "credentials rejected; reconnect with a new key",
+    403: "key lacks permission for this target",
+    404: "target not found; check the id in the account config",
+    409: "target is not running; start or resume it first",
+    429: "provider rate limit or concurrency quota reached",
+  };
+  return `${host}: HTTP ${res.status}${code ? ` ${code.slice(0, 80)}` : ""} (${hint[res.status] ?? "unexpected response"})`;
+}
+
+/** One provider call. Network errors and non-2xx answers throw ProviderDown with a safe message. */
+export async function call(a: AccountCtx, url: string, auth: Auth, body?: unknown): Promise<Response> {
+  const host = new URL(url).host;
   let res: Response;
   try {
-    res = await a.fetch(url, { headers: { authorization: `Bearer ${a.secret}` } });
+    res = await a.fetch(url, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { ...authHeader(a, auth), accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
   } catch {
-    return { status: "error", detail: `cannot reach ${new URL(url).host}`, balance_cents: null };
+    throw new ProviderDown(`cannot reach ${host}`);
   }
-  if (res.ok) return { status: "ready", detail: `credentials accepted by ${new URL(url).host}`, balance_cents: null };
-  if (res.status === 401 || res.status === 403) {
-    return { status: "error", detail: `credentials rejected (HTTP ${res.status}); reconnect with a new key`, balance_cents: null };
+  if (!res.ok) throw new ProviderDown(await why(res, host));
+  return res;
+}
+
+/**
+ * Verify = the key works AND the explicit existing target is there and usable,
+ * via a read-only GET that creates and costs nothing. Never picks or creates a target.
+ */
+export async function targetVerify(
+  a: AccountCtx,
+  t: { field: string; url: (id: string) => string; state: (body: Record<string, unknown>) => unknown; ready: string[]; auth: Auth },
+): Promise<Verification> {
+  if (!a.secret) return missingSecret(a);
+  const id = a.config[t.field];
+  if (!id) return { status: "needs_setup", detail: `set config ${t.field} to an existing target; agent-ws never creates one`, balance_cents: null };
+  let body: Record<string, unknown>;
+  try {
+    body = (await (await call(a, t.url(encodeURIComponent(id)), t.auth)).json()) as Record<string, unknown>;
+  } catch (e) {
+    return { status: "error", detail: e instanceof ProviderDown ? e.message : "unreadable provider response", balance_cents: null };
   }
-  return { status: "error", detail: `unexpected HTTP ${res.status} from ${new URL(url).host}`, balance_cents: null };
+  const state = String(t.state(body) ?? "unknown");
+  if (t.ready.includes(state)) return { status: "ready", detail: `${t.field} ${id} is ${state}`, balance_cents: null };
+  return { status: "needs_setup", detail: `${t.field} ${id} is ${state}; start or resume it, then verify again`, balance_cents: null };
+}
+
+/** Parses an SSE exec stream: stdout/stderr chunks, then one exit (result) or error event. */
+export function parseSse(text: string): { output: string; exit: Record<string, unknown> | null; error: string | null } {
+  let output = "";
+  let exit: Record<string, unknown> | null = null;
+  let error: string | null = null;
+  for (const block of text.split(/\r?\n\r?\n/)) {
+    const event = /^event:\s*(.+)$/m.exec(block)?.[1]?.trim();
+    const data = [...block.matchAll(/^data:\s?(.*)$/gm)].map((m) => m[1]).join("\n");
+    if (!event || !data) continue;
+    const d = JSON.parse(data) as Record<string, unknown>;
+    if (event === "stdout" || event === "stderr") output += String(d.data ?? "");
+    else if (event === "exit") exit = d;
+    else if (event === "error") error = String(d.code ?? d.error ?? "stream error");
+  }
+  return { output, exit, error };
+}
+
+const s = (v: unknown) => (typeof v === "string" ? v : "");
+
+/** Normalises the providers' exec results: exit code null means timeout or kill. */
+export function execResult(r: { exit: unknown; stdout: unknown; stderr: unknown; timedOut?: unknown; signal?: unknown }): ExecResult {
+  const code = typeof r.exit === "number" ? r.exit : r.timedOut ? 124 : 1;
+  const error = r.timedOut ? "command timed out" : typeof r.exit !== "number" ? `command killed${r.signal ? ` by ${r.signal}` : ""}` : null;
+  return { exit_code: code, output: s(r.stdout) + s(r.stderr), cost_cents: null, error };
 }
 
 /** The Worker cannot run ssh, CLIs or local OAuth; the device's `agent-ws doctor` checks these. */

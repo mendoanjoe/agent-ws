@@ -1,8 +1,10 @@
-import { type Adapter, ProviderDown, httpVerify, manifest, shellJoin } from "../adapter.ts";
+import { type Adapter, EXEC_TIMEOUT_S, call, execResult, manifest, shellJoin, targetVerify } from "../adapter.ts";
 
-const API = "https://api.freestyle.sh/v1";
+// Official OpenAPI: https://api.freestyle.sh/openapi.json (Bearer API key).
+// POST /v5/vms/{vmIdOrSlug}/exec-await: {command, timeoutMs<=300000} -> {statusCode|null, stdout, stderr};
+// statusCode is absent when the timeout killed the command. CLI equivalent: freestyle vm exec <vm> -- <cmd>.
+const API = "https://api.freestyle.sh/v5";
 
-// Runs in an existing VM named by config.vm_id; it never creates (and pays for) a new VM.
 export const freestyle: Adapter = {
   manifest: manifest({
     id: "freestyle",
@@ -11,37 +13,23 @@ export const freestyle: Adapter = {
     paid: true,
     cost_model: "metered",
     capabilities: { verify: true, exec: true, balance: false, usage: false },
-    config_fields: [{ key: "vm_id", label: "VM id or slug to run in", required: true }],
+    config_fields: [{ key: "vm_id", label: "Existing Freestyle VM id or slug (never created for you)", required: true }],
     setup: [
-      "Create an API key in the Freestyle dashboard and a VM (freestyle vm create).",
+      "Create a VM yourself (freestyle vm create) and an API key.",
       "sv set FREESTYLE_KEY_<ACCOUNT> -e production, then sv push cf -e production.",
-      "Set secret_ref to that name and config vm_id to the VM, then press Verify.",
+      "Set secret_ref and config vm_id, then press Verify (it must be running).",
     ],
-    docs_url: "https://docs.freestyle.sh/API-Reference/vm/exec_await",
-    unverified: [`GET ${API}/vms (credential check)`, `POST ${API}/vms/{vm_id}/exec-await response fields`],
+    docs_url: "https://www.freestyle.sh/docs/vms/cli",
+    unverified: ["not yet run against a live Freestyle account"],
   }),
-  async verify(a) {
-    if (!a.config.vm_id) return { status: "needs_setup", detail: "set config vm_id to the VM commands run in", balance_cents: null };
-    return httpVerify(a, `${API}/vms`);
-  },
+  verify: (a) =>
+    targetVerify(a, { field: "vm_id", url: (id) => `${API}/vms/${id}`, state: (b) => b.state, ready: ["running"], auth: "bearer" }),
   async exec(a, command) {
-    let res: Response;
-    try {
-      res = await a.fetch(`${API}/vms/${encodeURIComponent(a.config.vm_id)}/exec-await`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${a.secret}`, "content-type": "application/json" },
-        body: JSON.stringify({ command: shellJoin(command) }),
-      });
-    } catch {
-      throw new ProviderDown("cannot reach api.freestyle.sh");
-    }
-    if (!res.ok) throw new ProviderDown(`freestyle exec failed: HTTP ${res.status}`);
+    const res = await call(a, `${API}/vms/${encodeURIComponent(a.config.vm_id)}/exec-await`, "bearer", {
+      command: shellJoin(command),
+      timeoutMs: EXEC_TIMEOUT_S * 1000,
+    });
     const r = (await res.json()) as Record<string, unknown>;
-    const code = r.exitCode ?? r.exit_code ?? r.statusCode;
-    return {
-      exit_code: typeof code === "number" ? code : 1,
-      output: [r.stdout, r.stderr].filter((s) => typeof s === "string").join(""),
-      cost_cents: null,
-    };
+    return execResult({ exit: r.statusCode, stdout: r.stdout, stderr: r.stderr, timedOut: typeof r.statusCode !== "number" });
   },
 };

@@ -49,6 +49,8 @@ function blocker(a: Account, repo: string, allowPaid: boolean, est: number | nul
   // Fail closed: a cap cannot hold if spend or the task's cost bound is unknown.
   if (a.cost_cap_cents != null && a.spent_cents == null) return ["COST_UNKNOWN", "cost cap set but spend is unknown; reset spent_cents"];
   if (a.cost_cap_cents != null && estimateFor(a, est) == null) return ["COST_UNKNOWN", "cost cap set: pass estimated_cost_cents (agent-ws run --estimated-cost-cents N)"];
+  // A billed task is never free: a 0 bound would be charged as 0 when the provider reports no cost.
+  if (a.cost_cap_cents != null && m.cost_model !== "free" && est === 0) return ["COST_UNKNOWN", "cost cap set: estimated_cost_cents must be at least 1 for a billed provider"];
   return null;
 }
 
