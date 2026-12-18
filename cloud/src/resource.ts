@@ -94,8 +94,14 @@ export async function settle(
 /** Cancel: task cancelled and slot plus estimate released, never charged. */
 export async function cancel(c: Ctx, task_id: string): Promise<boolean> {
   const [t] = await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE tasks SET state = 'cancelled', finished_at = ? WHERE id = ? AND state IN ('reserved', 'running')").bind(c.now, task_id),
-    c.env.DB.prepare("UPDATE resources SET state = 'released', released_at = ? WHERE task_id = ? AND state != 'released'").bind(c.now, task_id),
+    // A managed command already sent to the provider keeps running (and costing) there,
+    // so only a reserved or a local-runner task can be cancelled; the check is in the UPDATE.
+    c.env.DB.prepare(
+      "UPDATE tasks SET state = 'cancelled', finished_at = ? WHERE id = ? AND (state = 'reserved' OR (state = 'running' AND runner = 'local'))",
+    ).bind(c.now, task_id),
+    c.env.DB.prepare(
+      "UPDATE resources SET state = 'released', released_at = ?1 WHERE task_id = ?2 AND state != 'released' AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2 AND state = 'cancelled')",
+    ).bind(c.now, task_id),
   ]);
   return t.meta.changes === 1;
 }
@@ -111,11 +117,14 @@ export const sweepExpired = (c: Ctx) =>
     c.env.DB.prepare("UPDATE resources SET state = 'released', released_at = ?1 WHERE state != 'released' AND lease_expires_at <= ?1").bind(c.now),
   ]);
 
-export const markRunning = (c: Ctx, task_id: string) =>
-  c.env.DB.batch([
+/** False when the task left 'reserved' first (cancelled): then nothing may be started. */
+export async function markRunning(c: Ctx, task_id: string): Promise<boolean> {
+  const [, t] = await c.env.DB.batch([
     c.env.DB.prepare("UPDATE resources SET state = 'running' WHERE task_id = ? AND state = 'reserved'").bind(task_id),
     c.env.DB.prepare("UPDATE tasks SET state = 'running' WHERE id = ? AND state = 'reserved'").bind(task_id),
   ]);
+  return t.meta.changes === 1;
+}
 
 export async function listResources(c: Ctx): Promise<Response> {
   const { results } = await c.env.DB.prepare(

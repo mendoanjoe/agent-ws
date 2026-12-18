@@ -115,7 +115,7 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   const adapter = adapterFor(a.provider_id);
 
   if (adapter.manifest.runner === "managed") {
-    await markRunning(c, task_id);
+    if (!(await markRunning(c, task_id))) fail(409, "CANCELLED", `task ${task_id} was cancelled before it started`);
     try {
       const r = await adapter.exec!(accountCtx(c, a), command);
       await settle(c, task_id, {
@@ -169,10 +169,10 @@ export async function postResult(c: Ctx, p: Principal, id: string): Promise<Resp
 export async function cancelTask(c: Ctx, p: Principal, id: string): Promise<Response> {
   const t = await getTask(c, id);
   ownTask(p, t);
-  // A managed command already sent to the provider keeps running (and costing) there;
-  // releasing it here would free its cost reservation early. It settles when exec returns.
-  if (t.runner === "managed" && t.state === "running") fail(409, "CONFLICT", "a managed command is running at the provider; it settles when it returns or times out");
-  if (!(await cancel(c, id))) fail(409, "CONFLICT", `task is already ${t.state}`);
+  if (!(await cancel(c, id))) {
+    const now = await getTask(c, id);
+    fail(409, "CONFLICT", now.runner === "managed" && now.state === "running" ? "a managed command is running at the provider; it settles when it returns or times out" : `task is already ${now.state}`);
+  }
   return json(await getTask(c, id));
 }
 
