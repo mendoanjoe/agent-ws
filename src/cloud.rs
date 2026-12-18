@@ -243,6 +243,8 @@ pub fn call_until(
     drop(header_w);
     let mut cmd = Command::new("curl");
     cmd.args([
+        // First argument, or curl reads ~/.curlrc (a proxy, --insecure, headers).
+        "-q",
         "-sS",
         "--max-time",
         &max_secs.to_string(),

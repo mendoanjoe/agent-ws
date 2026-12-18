@@ -64,7 +64,13 @@ async function world(o: { env?: Record<string, string>; fetcher?: typeof fetch }
   for (const a of [["init", "-q"], ["add", "."], ["-c", "user.email=e@x", "-c", "user.name=e", "commit", "-q", "-m", "init"], ["remote", "add", "origin", "git@github.com:Acme/Demo.git"]]) {
     assert.equal((await run("git", a, { cwd: repo })).code, 0);
   }
-  const env: Record<string, string> = { AGENT_WS_HOME: home, AGENT_WS_NO_REFILL: "1", AGENT_WS_NO_AUTO_PRUNE: "1", AGENT_WS_SSH: fakeSsh, AGENT_WS_API_KEY: "", AGENT_WS_API_URL: "" };
+  // A hostile ~/.curlrc: if curl honored it, every API answer would go to a file instead of
+  // the CLI (and a proxy would be used). `curl -q` must ignore it, in every test.
+  const userHome = join(tmp, "user-home");
+  const curlrcHonored = join(tmp, "curlrc-honored");
+  mkdirSync(userHome);
+  writeFileSync(join(userHome, ".curlrc"), `output = "${curlrcHonored}"\nproxy = "http://127.0.0.1:9"\nheader = "x-from-curlrc: 1"\n`);
+  const env: Record<string, string> = { HOME: userHome, AGENT_WS_HOME: home, AGENT_WS_NO_REFILL: "1", AGENT_WS_NO_AUTO_PRUNE: "1", AGENT_WS_SSH: fakeSsh, AGENT_WS_API_KEY: "", AGENT_WS_API_URL: "" };
   const outputs: string[] = [];
   const cli = async (args: string[], input?: string, extra: Record<string, string> = {}) => {
     const r = await run(BIN, args, { cwd: repo, env: { ...env, ...extra }, input });
@@ -112,7 +118,7 @@ async function world(o: { env?: Record<string, string>; fetcher?: typeof fetch }
     };
     return { done, signal };
   };
-  return { server, base, tmp, repo, home, remoteDir, env, outputs, cli, api, device, account, bind, start };
+  return { server, base, tmp, repo, home, remoteDir, env, outputs, cli, api, device, account, bind, start, curlrcHonored };
 }
 
 test("dashboard -> device key -> CLI login/list/doctor/run -> result", { skip: SKIP }, async () => {
@@ -449,7 +455,10 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     assert.equal((await cAcc()).spent_cents, 7, "a run that ran is charged its bound once");
 
     // Vanishing session: listed by `colab sessions`, gone when `colab ssh -- CMD` resolves it.
-    // The CLI exits 2 without creating anything; agent-ws reports it and releases uncharged.
+    // The CLI exits 2 without creating anything; agent-ws reports it. The session was checked
+    // before /start, but this one vanished after the server recorded the start, so the server
+    // refuses never_ran and the task is cancelled at its bound, once (a device cannot prove a
+    // started command never ran). A session that is missing at the pre-start check is uncharged.
     writeFileSync(join(backend, "carol"), rows("gpu"));
     writeFileSync(join(backend, "carol.live"), "");
     const v = await runC("touch", join(w.tmp, "should-not-run"));
@@ -459,8 +468,9 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     assert.equal(JSON.parse(v.stderr.trim().split("\n").at(-1)!).code, "NOT_FOUND");
     assert.match(v.stderr, /stopped before the command ran; nothing ran and no runtime was created/);
     assert.ok(!existsSync(join(w.tmp, "should-not-run")));
-    assert.equal((await w.api("GET", "/tasks")).body[0].state, "cancelled");
-    assert.deepEqual([(await cAcc()).spent_cents, (await cAcc()).reserved_cents], [7, 0], "vanished run uncharged");
+    const vt = (await w.api("GET", "/tasks")).body[0];
+    assert.deepEqual([vt.state, vt.cost_cents], ["cancelled", 7]);
+    assert.deepEqual([(await cAcc()).spent_cents, (await cAcc()).reserved_cents], [14, 0], "a run that vanished after start is charged its bound once");
     assert.ok(!existsSync(join(backend, "CREATED")), "no runtime was created");
     rmSync(join(backend, "carol.live"));
 
@@ -777,6 +787,110 @@ test("heartbeats keep a long run alive past its lease; key revocation and server
     assert.ok(Date.now() - at < 5000, "stopped within a poll or two");
     await until(() => gone(rv.pid), "the command of a revoked device to be killed");
     assert.ok(!w.outputs.join("\n").includes(dev.key));
+  } finally {
+    w.server.close();
+  }
+});
+
+test("local provider: heartbeats keep a run alive past its lease; expiry, Ctrl-C and success all clean up", { skip: SKIP }, async () => {
+  // The 15 min lease scaled down to 1.5 s: a 4 s run outlives it ~2.7x, like a 40 min run would.
+  const w = await world({ env: { RUNNER_LEASE_MS: "1500" } });
+  try {
+    await w.api("POST", "/accounts", { provider_id: "local", name: "here", max_concurrency: 3, repo_allowlist: ["github.com/acme/*"] });
+    const dev = await w.device("local-hb");
+    await w.bind(dev.device.id);
+    assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
+    assert.equal((await w.cli(["doctor", "--json"])).code, 0);
+    const active = async () => (await w.api("GET", "/resources")).body.filter((r: any) => r.state !== "released").length;
+
+    const ok = await w.cli(["run", "--account", "here", "--json", "--", "sh", "-c", "sleep 4; echo survived"], undefined, { AGENT_WS_HEARTBEAT_MS: "300" });
+    assert.equal(ok.code, 0, ok.stderr);
+    const t = pureJson(ok);
+    assert.deepEqual([t.state, t.output_tail.trim(), t.cost_cents], ["succeeded", "survived", 0]);
+    assert.ok(t.finished_at - t.started_at >= 4000, "it ran past the lease");
+    assert.equal(await active(), 0, "slot released after success");
+
+    let n = 0;
+    const longRun = async (heartbeatMs: string) => {
+      const pidfile = join(w.tmp, `local-${++n}.pid`);
+      const run = w.start(["run", "--account", "here", "--json", "--", "sh", "-c", `echo $$ > ${pidfile}; exec sleep 30`], { AGENT_WS_HEARTBEAT_MS: heartbeatMs });
+      await until(() => existsSync(pidfile) && readFileSync(pidfile, "utf8").trim(), "the local command to start");
+      return { ...run, pid: Number(readFileSync(pidfile, "utf8")) };
+    };
+
+    // Lease expiry (heartbeats too rare): the server fails the task, the CLI stops and reaps
+    // the command and exits non-zero with the server's state.
+    const ex = await longRun("600000");
+    const oe = await ex.done;
+    assert.equal(oe.code, 1, oe.stderr);
+    const ee = JSON.parse(oe.stderr.trim().split("\n").at(-1)!);
+    assert.equal(ee.code, "CONFLICT");
+    assert.match(ee.error, /command stopped: the task is already failed \(lease expired after the command started/);
+    await until(() => gone(ex.pid), "the expired local command to be killed");
+    assert.equal(await active(), 0);
+
+    // Ctrl-C: the command's group is stopped and reaped, the task cancelled, exit 130.
+    const ic = await longRun("300");
+    ic.signal("SIGINT");
+    const oi = await ic.done;
+    assert.equal(oi.code, 130, oi.stderr);
+    assert.ok(oi.ms < 5000, `exited ${oi.ms} ms after Ctrl-C`);
+    assert.deepEqual([pureJson(oi).state, pureJson(oi).interrupted], ["cancelled", "Ctrl-C"]);
+    await until(() => gone(ic.pid), "the interrupted local command to be killed");
+    assert.equal(await active(), 0, "no lease left dangling");
+    assert.ok(!existsSync(w.curlrcHonored), "~/.curlrc was ignored (curl -q)");
+  } finally {
+    w.server.close();
+  }
+});
+
+test("a failed run after /start: cancel without never_ran when started, never_ran only before; cost exactly once", { skip: SKIP }, async () => {
+  const w = await world();
+  // curl that misbehaves only for /start: "uncertain" = the server got it but the CLI sees a
+  // timeout; "reject" = a 409 answer without reaching the server.
+  const bin = join(w.tmp, "bin");
+  mkdirSync(bin);
+  const realCurl = execFileSync("sh", ["-c", "command -v curl"], { encoding: "utf8" }).trim();
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/bin/sh\nfor a; do last="$a"; done\ncase "$FAKE_START:$last" in\n  uncertain:*/start) "${realCurl}" "$@" >/dev/null 2>&1; echo "curl: (28) Operation timed out" >&2; exit 28;;\n  reject:*/start) printf '{"code":"CONFLICT","error":"task is cancelled"}\\n409'; exit 0;;\nesac\nexec "${realCurl}" "$@"\n`,
+  );
+  chmodSync(join(bin, "curl"), 0o755);
+  try {
+    await w.api("POST", "/accounts", { provider_id: "ssh", name: "box", max_concurrency: 3, cost_cap_cents: 1000, config: { host: "box", workdir: w.remoteDir }, repo_allowlist: ["github.com/acme/*"] });
+    const dev = await w.device("n3");
+    await w.bind(dev.device.id);
+    assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
+    assert.equal((await w.cli(["doctor", "--json"])).code, 0);
+    const spent = async () => (await w.account("box")).spent_cents;
+    const go = (rid: string, extra: Record<string, string>) =>
+      w.cli(["run", "--account", "box", "--estimated-cost-cents", "50", "--request-id", rid, "--json", "--", "echo", "hi"], undefined, { PATH: `${bin}:${process.env.PATH}`, ...extra });
+    const task = async (rid: string) => (await w.api("GET", `/tasks?client_request_id=${rid}`)).body[0];
+
+    // Start confirmed, then the exec fails (ssh binary missing): charged once, plain cancel.
+    const a = await go("req_n3_exec_fails", { AGENT_WS_SSH: join(w.tmp, "no-such-ssh") });
+    assert.equal(a.code, 1, a.stderr);
+    const ta = await task("req_n3_exec_fails");
+    assert.deepEqual([ta.state, ta.cost_cents, ta.started_at != null], ["cancelled", 50, true]);
+    assert.match(ta.error, /after the command started: charged its estimate/);
+    assert.equal(await spent(), 50);
+
+    // Start recorded but its answer lost: never_ran is refused by the server, then a plain
+    // cancel charges once.
+    const b = await go("req_n3_start_lost", { FAKE_START: "uncertain" });
+    assert.equal(b.code, 1, b.stderr);
+    const tb = await task("req_n3_start_lost");
+    assert.deepEqual([tb.state, tb.cost_cents, tb.started_at != null], ["cancelled", 50, true]);
+    assert.equal(await spent(), 100);
+
+    // Start rejected (never recorded): never_ran, uncharged.
+    const c = await go("req_n3_start_rejected", { FAKE_START: "reject" });
+    assert.equal(c.code, 1, c.stderr);
+    const tc = await task("req_n3_start_rejected");
+    assert.deepEqual([tc.state, tc.cost_cents, tc.started_at], ["cancelled", null, null]);
+    assert.match(tc.error, /before start: the runner reported the command never ran/);
+    assert.equal(await spent(), 100);
+    assert.equal((await w.account("box")).reserved_cents, 0);
   } finally {
     w.server.close();
   }

@@ -708,15 +708,13 @@ fn execute(
                 use_pool: true,
                 ..Default::default()
             })?;
+            let cmd = repo.command(ws, command)?;
             if !begin(s, id, started)? {
                 return not_started();
             }
-            let code = repo.exec(ws, command, true)?;
-            Ok((
-                code,
-                repo.run_log(ws, cloud::OUTPUT_TAIL)?.unwrap_or_default(),
-                Ended::Ran,
-            ))
+            // Supervised like ssh/colab: heartbeats keep the 15 min lease alive for as long
+            // as the command runs; cancel, expiry, key loss and Ctrl-C stop its group.
+            supervise(cmd, "the command", s, id)
         }
         "ssh" => {
             let cfg = |k: &str| account["config"][k].as_str().unwrap_or("").to_string();
@@ -854,6 +852,52 @@ fn report_interrupt(s: &Session, id: &str, started: bool, json: bool) -> Result<
     Ok(130)
 }
 
+/// What to say about a managed task the API answered with before it ended (a replayed request).
+/// `running`: the provider has the command; it settles when that returns. `reserved`: the
+/// request that made it was cut off before the command was handed over, so it never runs.
+fn managed_note(state: &str, id: &str, request_id: &str) -> Option<String> {
+    match state {
+        "running" => Some(format!(
+            "task {id} (request {request_id}) is still running at the provider and cannot be cancelled; check it again with the same --request-id, it settles when the provider returns"
+        )),
+        "reserved" => Some(format!(
+            "task {id} (request {request_id}) was reserved but never handed to the provider, and will not run: free its slot with `agent-ws cancel --request-id {request_id}` (uncharged), or its lease expires it uncharged"
+        )),
+        _ => None,
+    }
+}
+
+/// The body of the cancel that releases a task after `execute` failed: `never_ran` only
+/// while no start was confirmed. The server has the last word: it refuses `never_ran`
+/// (409) once it recorded a start whose answer got lost, and then a plain cancel follows.
+fn release_body(started: bool) -> Value {
+    if started {
+        json!({})
+    } else {
+        json!({ "never_ran": true })
+    }
+}
+
+/// Releases a task whose `execute` failed. Confirmed start: a plain cancel (the estimate is
+/// charged once). Otherwise `never_ran` (uncharged); if the server answers 409 because it
+/// did record the start (the /start answer was lost), a plain cancel settles it, charged.
+/// A task that already ended answers 409 twice and nothing changes. Says what was charged,
+/// on stderr, unless `json` (there stderr carries only the error document).
+fn release_after_error(s: &Session, id: &str, started: bool, json: bool) {
+    let cancel = |body: Value| {
+        cloud::call_within(s, "POST", &format!("/tasks/{id}/cancel"), Some(&body), 10)
+    };
+    let mut done = cancel(release_body(started));
+    if !started
+        && matches!(&done, Err(e) if agent_ws::error_code(e) == ErrorCode::Conflict && format!("{e:#}").contains("never_ran is refused"))
+    {
+        done = cancel(release_body(true));
+    }
+    if let (Ok(t), false) = (&done, json) {
+        eprintln!("agent-ws: task {id}: {}", cancel_note(t));
+    }
+}
+
 pub fn run(json: bool, o: RunOpts) -> Result<i32> {
     let s = cloud::require()?;
     let repo = here();
@@ -891,7 +935,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
     // Installed before the request, so a Ctrl-C/SIGTERM from here on is always handled:
     // never a silent exit between the reservation and the command. Held until this function
     // returns, so a second Ctrl-C during cleanup is also caught.
-    let mut interrupts = Some(InterruptGuard::new());
+    let _interrupts = InterruptGuard::new();
     let created = match cloud::call_until(
         &s,
         "POST",
@@ -927,10 +971,8 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         if !json {
             print!("{}", task["output_tail"].as_str().unwrap_or(""));
         }
-        if matches!(state, "reserved" | "running") {
-            eprintln!(
-                "agent-ws: task {id} (request {request_id}) is still running at the provider; check it again with the same --request-id"
-            );
+        if let Some(note) = managed_note(state, &id, &request_id) {
+            eprintln!("agent-ws: {note}");
         }
         task.clone()
     } else if state != "reserved" {
@@ -940,20 +982,12 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         );
         task.clone()
     } else {
-        let provider = created["account"]["provider_id"].as_str().unwrap_or("");
-        if provider == "local" {
-            // The local provider keeps its own Ctrl-C handling (exec ignores it, the command gets it).
-            drop(interrupts.take());
-            if interrupted() {
-                return report_interrupt(&s, &id, false, json);
-            }
-        }
         let started = std::cell::Cell::new(false);
         let ran = {
             let _guard = json.then(StdoutToStderr::new);
             execute(&s, &created, repo.as_ref(), &ws, &o.command, &started)
         };
-        if interrupts.is_some() && interrupted() {
+        if interrupted() {
             return report_interrupt(&s, &id, started.get(), json);
         }
         let (code, output) = match ran {
@@ -975,15 +1009,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
             }
             Ok((c, out, Ended::Ran)) => (c, out),
             Err(e) => {
-                // It never ran (a gate, a missing tool, bad config, the session vanished):
-                // release it uncharged, even if the start was already recorded.
-                let _ = cloud::call_within(
-                    &s,
-                    "POST",
-                    &format!("/tasks/{id}/cancel"),
-                    Some(&json!({ "never_ran": true })),
-                    10,
-                );
+                release_after_error(&s, &id, started.get(), json);
                 return Err(e);
             }
         };
@@ -1093,5 +1119,27 @@ mod tests {
         assert!(note(json!({ "started_at": 1, "cost_cents": 0 })).contains("nothing charged"));
         assert!(note(json!({ "started_at": 1, "cost_cents": 50 })).contains("charged (50 cents)"));
         assert!(note(json!({ "started_at": 1, "cost_cents": null })).contains("charged (unknown)"));
+    }
+
+    #[test]
+    fn never_ran_only_before_a_confirmed_start() {
+        assert_eq!(release_body(false), json!({ "never_ran": true }));
+        assert_eq!(release_body(true), json!({}));
+    }
+
+    #[test]
+    fn a_replayed_managed_task_says_whether_it_will_run() {
+        let running = managed_note("running", "tsk_1", "req_abcdefgh").unwrap();
+        assert!(
+            running.contains("still running at the provider")
+                && running.contains("cannot be cancelled")
+        );
+        let reserved = managed_note("reserved", "tsk_1", "req_abcdefgh").unwrap();
+        assert!(
+            reserved.contains("never handed to the provider")
+                && reserved.contains("agent-ws cancel --request-id req_abcdefgh")
+        );
+        assert!(!reserved.contains("still running"));
+        assert_eq!(managed_note("succeeded", "tsk_1", "req_abcdefgh"), None);
     }
 }
