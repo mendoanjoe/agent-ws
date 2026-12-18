@@ -6,3 +6,6 @@
 /desktop/node_modules
 /desktop/dist
 /desktop/src-tauri/gen
+/cloud/.dev
+/cloud/node_modules
+/cloud/.wrangler
