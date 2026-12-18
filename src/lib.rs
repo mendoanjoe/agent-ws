@@ -14,6 +14,7 @@ compile_error!(
 
 pub mod claude;
 pub mod cloud;
+pub mod colab;
 pub mod config;
 pub mod fsutil;
 pub mod git;

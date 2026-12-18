@@ -2,6 +2,7 @@
 
 use crate::print;
 use agent_ws::cloud::{self, Session};
+use agent_ws::colab;
 use agent_ws::{ErrorCode, Repo, SpawnOpts, coded_err};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -175,26 +176,47 @@ fn device_check(a: &Value, repo: Option<&Repo>) -> (bool, String) {
             }
         }
         "colab" => {
-            let id = a["id"].as_str().unwrap_or("");
-            let dir = cloud::config_path()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("colab").join(id)));
-            match dir {
-                Some(d) if d.is_dir() => (
-                    true,
-                    format!(
-                        "isolated profile {} present (sign-in itself is not checked; Colab cannot run tasks)",
-                        d.display()
-                    ),
-                ),
-                Some(d) => (
+            let dir = match colab::profile(a["id"].as_str().unwrap_or("")) {
+                Ok(d) => d,
+                Err(e) => return (false, format!("{e:#}")),
+            };
+            let token = colab::token_path(&dir);
+            let signed_in = if token.is_file() {
+                format!("ADC token {}", token.display())
+            } else {
+                format!("not signed in: {}", colab::login_command(&dir))
+            };
+            match colab_target(a) {
+                Ok((_, session)) => {
+                    // Shown as printed: agent-ws does not parse a balance out of it.
+                    let usage = colab::command(&dir, &["usage"])
+                        .stdin(std::process::Stdio::null())
+                        .output();
+                    let usage = match usage {
+                        Ok(o) if o.status.success() => {
+                            let t = String::from_utf8_lossy(&o.stdout);
+                            format!(
+                                "usage: {}",
+                                t.split_whitespace().collect::<Vec<_>>().join(" ")
+                            )
+                        }
+                        Ok(o) => {
+                            format!("usage unavailable (exit {})", o.status.code().unwrap_or(-1))
+                        }
+                        Err(e) => format!("usage unavailable ({e})"),
+                    };
+                    (
+                        true,
+                        format!(
+                            "session {session} is running in profile {}; {signed_in}; {usage}",
+                            dir.display()
+                        ),
+                    )
+                }
+                Err(e) => (
                     false,
-                    format!(
-                        "create the isolated profile dir {} and sign in with that profile only",
-                        d.display()
-                    ),
+                    format!("{e:#}; profile {}; {signed_in}", dir.display()),
                 ),
-                None => (false, "no home directory".into()),
             }
         }
         other => (
@@ -302,7 +324,10 @@ pub fn doctor(json: bool) -> Result<i32> {
                         &s,
                         "POST",
                         &format!("/accounts/{id}/runner-check"),
-                        Some(&json!({ "ok": ok, "detail": detail })),
+                        // The API keeps 500 chars; the full detail is printed here.
+                        Some(
+                            &json!({ "ok": ok, "detail": detail.chars().take(500).collect::<String>() }),
+                        ),
                     )
                     .is_ok();
                 let note = if reported {
@@ -342,19 +367,169 @@ pub struct RunOpts {
     pub provider: Option<String>,
     pub account: Option<String>,
     pub allow_paid: bool,
+    pub estimated_cost_cents: Option<u64>,
     pub repo: Option<String>,
     pub workspace: Option<String>,
     pub command: Vec<String>,
 }
 
-/// Runs the command for a local-runner task; returns (exit code, output tail).
+/// While alive, fd 1 points at stderr, so `--json` stdout carries only the final JSON
+/// even when a runner writes the command's output to "stdout".
+struct StdoutToStderr(i32);
+
+impl StdoutToStderr {
+    fn new() -> Self {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: plain fd syscalls on our own stdio descriptors.
+        unsafe {
+            let saved = libc::dup(1);
+            libc::dup2(2, 1);
+            Self(saved)
+        }
+    }
+}
+
+impl Drop for StdoutToStderr {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        if self.0 >= 0 {
+            // SAFETY: restores the descriptor saved in `new`.
+            unsafe {
+                libc::dup2(self.0, 1);
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+/// How often a running command checks whether its task was cancelled.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Runs a runner child, copying its output through and capturing it. Every
+/// CANCEL_POLL it reads the task and kills the child once the task is cancelled.
+/// Returns (exit code, output, cancelled).
+fn supervise(
+    mut cmd: std::process::Command,
+    what: &str,
+    s: &Session,
+    id: &str,
+) -> Result<(i32, String, bool)> {
+    use std::io::{Read, Write};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("run {what}"))?;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let pump = |mut src: Box<dyn Read + Send>, to_stdout: bool| {
+        let captured = captured.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = src.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = if to_stdout {
+                    std::io::stdout().write_all(&buf[..n])
+                } else {
+                    std::io::stderr().write_all(&buf[..n])
+                };
+                if let Ok(mut c) = captured.lock() {
+                    c.extend_from_slice(&buf[..n]);
+                }
+            }
+        })
+    };
+    let pumps = [
+        pump(Box::new(child.stdout.take().context("stdout")?), true),
+        pump(Box::new(child.stderr.take().context("stderr")?), false),
+    ];
+    let mut cancelled = false;
+    let mut last = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if !cancelled && last.elapsed() >= CANCEL_POLL {
+            last = std::time::Instant::now();
+            if let Ok(t) = cloud::call(s, "GET", &format!("/tasks/{id}"), None)
+                && t["state"] == "cancelled"
+            {
+                cancelled = true;
+                let _ = child.kill();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // A killed child's own children may still hold the pipes: don't wait on them.
+    if !cancelled {
+        for p in pumps {
+            let _ = p.join();
+        }
+    }
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    let text = String::from_utf8_lossy(&captured.lock().map(|c| c.clone()).unwrap_or_default())
+        .into_owned();
+    Ok((code, text, cancelled))
+}
+
+/// The Colab account's existing session, checked with `colab sessions` in its own
+/// profile, so `colab ssh` can never create a runtime.
+fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
+    let session = account["config"]["session"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    colab::check_session(&session)?;
+    let dir = colab::profile(account["id"].as_str().unwrap_or(""))?;
+    let out = colab::command(&dir, &["sessions"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            coded_err(
+                ErrorCode::Unavailable,
+                format!("cannot run the colab CLI ({e}): install google-colab-cli"),
+            )
+        })?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(coded_err(
+            ErrorCode::Unavailable,
+            format!(
+                "`colab sessions` failed (exit {}): {}; sign in with: {}",
+                out.status.code().unwrap_or(-1),
+                err.trim().lines().last().unwrap_or(""),
+                colab::login_command(&dir)
+            ),
+        ));
+    }
+    if !colab::has_session(&String::from_utf8_lossy(&out.stdout), &session) {
+        return Err(coded_err(
+            ErrorCode::NotFound,
+            format!(
+                "Colab session {session:?} is not running for this account; start it yourself (agent-ws never creates a runtime)"
+            ),
+        ));
+    }
+    Ok((dir, session))
+}
+
+/// Runs the command for a local-runner task; returns (exit code, output, cancelled).
 fn execute(
+    s: &Session,
     created: &Value,
     repo: Option<&Repo>,
     ws: &str,
     command: &[String],
-) -> Result<(i32, String)> {
+) -> Result<(i32, String, bool)> {
     let account = &created["account"];
+    let id = created["task"]["id"].as_str().unwrap_or("");
     match account["provider_id"].as_str().unwrap_or("") {
         "local" => {
             let repo = repo.context(
@@ -370,6 +545,7 @@ fn execute(
             Ok((
                 code,
                 repo.run_log(ws, cloud::OUTPUT_TAIL)?.unwrap_or_default(),
+                false,
             ))
         }
         "ssh" => {
@@ -379,15 +555,15 @@ fn execute(
                 cloud::shell_join(&[cfg("workdir")]),
                 cloud::shell_join(command)
             );
-            let out = cloud::ssh(&cfg("host"), &["-o", "BatchMode=yes"], &remote)?
-                .output()
-                .context("run ssh")?;
-            use std::io::Write;
-            std::io::stdout().write_all(&out.stdout)?;
-            std::io::stderr().write_all(&out.stderr)?;
-            let text = String::from_utf8_lossy(&out.stdout).into_owned()
-                + &String::from_utf8_lossy(&out.stderr);
-            Ok((out.status.code().unwrap_or(255), text))
+            let cmd = cloud::ssh(&cfg("host"), &["-o", "BatchMode=yes"], &remote)?;
+            supervise(cmd, "ssh", s, id)
+        }
+        "colab" => {
+            let (dir, session) = colab_target(account)?;
+            // One argument after `--` is a remote shell line (Colab CLI README), so quote argv into it.
+            let mut cmd = colab::command(&dir, &["ssh", "-s", &session, "--"]);
+            cmd.arg(cloud::shell_join(command));
+            supervise(cmd, "colab ssh", s, id)
         }
         other => Err(coded_err(
             ErrorCode::InvalidInput,
@@ -421,6 +597,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
     let req = json!({
         "repo": repo_id, "workspace": ws, "command": o.command,
         "provider": o.provider, "account": o.account, "allow_paid": o.allow_paid,
+        "estimated_cost_cents": o.estimated_cost_cents,
     });
     let created = cloud::call(&s, "POST", "/tasks", Some(&req))?;
     let task = &created["task"];
@@ -432,12 +609,32 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
     );
 
     let done = if task["runner"] == "managed" {
-        print!("{}", task["output_tail"].as_str().unwrap_or(""));
+        if !json {
+            print!("{}", task["output_tail"].as_str().unwrap_or(""));
+        }
         task.clone()
     } else {
-        let (code, output, err) = match execute(&created, repo.as_ref(), &ws, &o.command) {
-            Ok((c, out)) => (c, out, None),
-            Err(e) => (-1, format!("agent-ws: {e:#}\n"), Some(e)),
+        let ran = {
+            let _guard = json.then(StdoutToStderr::new);
+            execute(&s, &created, repo.as_ref(), &ws, &o.command)
+        };
+        let (code, output) = match ran {
+            Ok((_, _, true)) => {
+                // Cancelled elsewhere: the reservation is already released; nothing to report.
+                let t = cloud::call(&s, "GET", &format!("/tasks/{id}"), None)?;
+                if json {
+                    println!("{}", serde_json::to_string(&t)?);
+                } else {
+                    eprintln!("agent-ws: task {id} was cancelled; command stopped");
+                }
+                return Ok(130);
+            }
+            Ok((c, out, false)) => (c, out),
+            Err(e) => {
+                // It never started (gate, missing tool, bad config): release it uncharged.
+                let _ = cloud::call(&s, "POST", &format!("/tasks/{id}/cancel"), Some(&json!({})));
+                return Err(e);
+            }
         };
         let cost = if created["account"]["provider_id"] == "local" {
             json!(0)
@@ -445,11 +642,8 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
             Value::Null
         };
         let body = json!({ "exit_code": code.clamp(-1, 255), "output_tail": cloud::tail(&output, cloud::OUTPUT_TAIL as usize), "cost_cents": cost });
-        let posted = cloud::call(&s, "POST", &format!("/tasks/{id}/result"), Some(&body));
-        if let Some(e) = err {
-            return Err(e);
-        }
-        posted.with_context(|| format!("report result of task {id}"))?
+        cloud::call(&s, "POST", &format!("/tasks/{id}/result"), Some(&body))
+            .with_context(|| format!("report result of task {id}"))?
     };
     let code = done["exit_code"].as_i64().unwrap_or(1) as i32;
     if json {

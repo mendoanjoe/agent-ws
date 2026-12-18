@@ -301,6 +301,10 @@ enum Cmd {
         /// Allow a paid provider. Never implied, even when --account names one.
         #[arg(long)]
         allow_paid: bool,
+        /// Upper bound of this run's cost in cents. Reserved against the account's
+        /// cost cap before it starts; required when a paid account has a cap.
+        #[arg(long)]
+        estimated_cost_cents: Option<u64>,
         /// Repository id like github.com/owner/name (default: from origin).
         #[arg(long)]
         repo: Option<String>,
@@ -500,6 +504,7 @@ fn run(cli: Cli) -> Result<i32> {
             provider,
             account,
             allow_paid,
+            estimated_cost_cents,
             repo,
             workspace,
             command,
@@ -509,6 +514,7 @@ fn run(cli: Cli) -> Result<i32> {
                 provider,
                 account,
                 allow_paid,
+                estimated_cost_cents,
                 repo,
                 workspace,
                 command,
