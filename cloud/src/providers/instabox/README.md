@@ -1,8 +1,12 @@
 # InstaBox
 
 - Runner: managed. Paid, metered.
-- Implemented: credential check, `GET https://api.instabox.sh/v1/templates` with `Authorization: Bearer`.
-- Not implemented: running commands, balance, usage.
-- Unverified: InstaBox may expect a different API key header; check on first Verify.
+- Target: `config.machine_id` (`m_…`), an existing machine. agent-ws never creates or resumes one.
+- Auth: `X-API-Key: ibk_…` (key needs scope `machines:write` for exec).
+- Verify: `GET https://api.instabox.sh/v1/machines/{machine_id}`; `ready` only when `state` is `running`.
+- Exec: `POST https://api.instabox.sh/v1/machines/{machine_id}/exec` with `{ "argv": [...], "timeoutSeconds": 300 }`
+  → `ExecResult` (`exitCode` 124 on timeout). JSON answers (with keepalive newlines) and SSE
+  (`stdout`/`stderr`/`exit`/`error` events) are both parsed.
+- Source: OpenAPI https://api.instabox.sh/v1/openapi.json. Unverified: not yet run against a live account.
 
-Setup: `sv set INSTABOX_KEY_<ACCOUNT> -e production`, `sv push cf -e production`, set `secret_ref`, press Verify.
+Setup: `sv set INSTABOX_KEY_<ACCOUNT> -e production && sv push cf -e production`, set `secret_ref` and `machine_id`, press Verify.

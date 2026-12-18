@@ -168,6 +168,14 @@ export interface TaskCreated {
   runner_env: Record<string, string>;
 }
 
+/**
+ * Task routes (device key or owner session):
+ * - `POST /tasks` (run) → 201 TaskCreated. Managed tasks have already run and settled.
+ * - `GET /tasks/:id` (read) → Task. A local runner polls it and kills its command once `cancelled`.
+ * - `POST /tasks/:id/result` (run) → Task. Local runner only; settles once (409 CANCELLED/CONFLICT after).
+ * - `POST /tasks/:id/cancel` (run) → Task. Releases the reservation without charging. Only a
+ *   `reserved` task or a running local-runner task; a managed command already at the provider → 409.
+ */
 export interface TaskResult {
   exit_code: number;
   output_tail: string;

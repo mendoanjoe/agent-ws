@@ -14,6 +14,9 @@ dashboard (owner) ──cookie──▶ Worker /api/v1 ◀──device key──
 - Contract: `contracts/v1/api.ts` (types) and `contracts/v1/fixtures/*.json`. Breaking changes go to `v2`.
 - Domains: `cloud/src/{auth,account,resource,workspace,task}.ts`; adapters in `cloud/src/providers/<id>/`.
 - The Worker never runs processes. SSH, Colab and local work runs on the device through the CLI.
+- Every provider runs on an **existing** target named in the account config (Vers `computer_id`,
+  Boat `sandbox_id`, InstaBox `machine_id`, Freestyle `vm_id`, Colab `session`, SSH `host`).
+  Nothing ever creates, starts or resumes a runtime. Endpoints and sources: each provider's `README.md`.
 
 ## Local development
 
@@ -29,6 +32,15 @@ sv run -e dev -- npm run dev  # http://localhost:8787 (needs BOOTSTRAP_TOKEN in 
 
 Keep it to one heavy process at a time on a 16 GB machine: build the CLI
 (`CARGO_BUILD_JOBS=1 cargo build -j 1`) before `npm test`, not alongside it.
+
+The real Workers runtime, locally (state in a temp dir, nothing in git; stop it right after):
+
+```sh
+P=$(mktemp -d)
+wrangler d1 migrations apply agent-ws-cloud --local --persist-to "$P"
+wrangler dev --local --persist-to "$P" --var BOOTSTRAP_TOKEN:<dev token>   # /api/v1/... and the dashboard
+wrangler deploy --dry-run --outdir "$P/out"                                 # bundle check, no upload
+```
 
 ## First run
 
@@ -62,7 +74,7 @@ sv links set production https://<worker>
 | Device key on the device | plaintext, mode 0600, or `AGENT_WS_API_KEY` via `sv run` | `~/.agent-ws/cloud.json` |
 | Provider API key | Workers secret; D1 holds only its **name** (`secret_ref`) | `sv` → `sv push cf` |
 | SSH keys | ssh-agent / `~/.ssh` on the device; never sent | device |
-| Colab Google session | one profile dir per account, `~/.agent-ws/colab/<account-id>/` | device |
+| Colab Google sign-in | per-account ADC token `~/.agent-ws/colab/<account-id>/gcloud/application_default_credentials.json`; null keyring, own HOME and sessions file | device |
 
 `secret_ref` must look like `VERS_KEY_WORK`; raw-looking values and config
 keys such as `api_key` are refused. Changing `secret_ref` or config resets the
@@ -80,9 +92,30 @@ not a code deploy.
 - Paid providers are skipped unless the request says `allow_paid`
   (`agent-ws run --allow-paid`), even when the account is named. A full free
   account never spills over to a paid one.
-- Spend `null` means unknown, never 0. A cost cap on an account whose spend is
-  unknown refuses tasks (`COST_UNKNOWN`) rather than guess.
-- Cancel (`agent-ws cancel ID` or the dashboard) frees the slot; a late result is rejected (`CANCELLED`).
+- Spend `null` means unknown, never 0. Accounts created with a cost cap (and free
+  providers) count spend from 0; an owner can reset it (`PATCH spent_cents`).
+- Cost caps are enforced atomically with the slot: one conditional `INSERT` takes the
+  slot and reserves `estimated_cost_cents` only if
+  `spent + reserved (active tasks) + estimate <= cap`. Two concurrent runs that each
+  fit but not together: one gets `LIMIT_EXCEEDED` (`COST_CAP_REACHED`).
+- Fail closed: under a cap, a run without an estimate, with 0 for a billed provider,
+  or on an account whose spend is unknown is refused (`COST_UNKNOWN`).
+- Finish is idempotent: the actual cost (or the estimate when the provider does not
+  report one) is charged once, in the same transaction that releases the slot. The
+  actual cost is charged even above the estimate, so spend can overrun the cap by that
+  difference; pick estimates as upper bounds.
+- Cancel, a provider failure before a result (unreachable, non-2xx) and lease expiry
+  release the reservation **without charging**. A managed command already sent to the
+  provider cannot be cancelled (it settles when it returns), and a 2xx answer that
+  cannot be read is charged the estimate.
+- Cancel (`agent-ws cancel ID` or the dashboard) frees the slot; a running ssh/colab
+  command sees it within ~2 s and is killed (`run` exits 130); a late result is rejected (`CANCELLED`).
+
+## CLI output
+
+`agent-ws run --json` prints exactly one JSON document on stdout (the task), so
+`agent-ws run --json -- cmd | jq .` works; the command's own output goes to stderr and
+is also in `output_tail`. Errors print `{ok:false, code, error}` on stderr with exit 1.
 
 ## Troubleshooting
 
@@ -95,4 +128,6 @@ not a code deploy.
 | `FORBIDDEN: REPO_NOT_ALLOWED` | Add the repo to an account's allowlist. Repo ids come from `origin` (`--repo` overrides). |
 | `LIMIT_EXCEEDED: NO_CAPACITY` | Slots or daily jobs used up; see Reservations, cancel stuck tasks. |
 | Account stays `unverified` | Local-runner accounts (local, ssh, colab) are checked by `agent-ws doctor` on the device, not by the Worker. |
-| Managed account `needs_setup` | Its Workers secret is missing: `sv set NAME -e production && sv push cf -e production`. |
+| Managed account `needs_setup` | Its Workers secret is missing (`sv set NAME -e production && sv push cf -e production`), its target id is not set, or the target is not running (start it yourself). |
+| `LIMIT_EXCEEDED: COST_UNKNOWN` | The account has a cap: pass `--estimated-cost-cents N` (an upper bound). |
+| Colab `NOT_FOUND: … not running` | Start the session yourself in that account's profile; agent-ws never creates one. Not signed in: run the `gcloud auth application-default login` command `agent-ws doctor` prints. |
