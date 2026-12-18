@@ -36,8 +36,9 @@ description: Create, checkpoint, sync, inspect, land, and clean up isolated copy
 - **Cloud (optional; everything above works without it)**:
   - `agent-ws doctor --json` (config, device sign-in, reachability, each provider account)
   - `agent-ws list --cloud --json` (provider catalog and named accounts; `spent_cents: null` = unknown, not 0)
-  - `agent-ws run [--provider P] [--account A] [--repo github.com/o/r] [--workspace W] [--estimated-cost-cents N] --json -- <cmd>` (stdout is exactly the task JSON, command output goes to stderr; exit code is the command's, 130 if the task was cancelled)
-  - Paid providers need `--allow-paid`; nothing falls back to a paid account on its own. An account with a cost cap needs `--estimated-cost-cents` (reserved before the run); the cap gates these estimates, it cannot limit what the provider actually bills.
+  - `agent-ws run [--provider P] [--account A] [--repo github.com/o/r] [--workspace W] [--estimated-cost-cents N] --json -- <cmd>` (stdout is exactly the task JSON, command output goes to stderr; exit code is the command's, 130 if the task was cancelled or interrupted)
+  - Paid providers need `--allow-paid`; nothing falls back to a paid account on its own. An account with a cost cap needs `--estimated-cost-cents` (reserved before the run, and charged at least that once the command starts); the cap gates these estimates, it cannot limit what the provider actually bills.
+  - If a run's request times out it prints a request id: `agent-ws cancel --request-id ID` finds and cancels what it made; re-running the same command with `--request-id ID` never runs it twice. Never retry blindly without it.
   - `agent-ws cancel <TASK_ID> --json`
   - Sign-in is the user's job (`agent-ws login`, or `sv run -- agent-ws ...` with `AGENT_WS_API_KEY`). Never print or store the key.
 - **JSON errors**:
@@ -311,12 +312,24 @@ enum Cmd {
         /// Workspace name (default: cloud-<random>).
         #[arg(long)]
         workspace: Option<String>,
+        /// Retry a run whose request timed out: pass the request id it printed (with the
+        /// same command and options). The API returns that request's task; never runs twice.
+        #[arg(long)]
+        request_id: Option<String>,
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Cancel a cloud task and release its reservation.
-    Cancel { task: String },
+    /// Cancel a cloud task and release its reservation (charged its estimate if the
+    /// command had started).
+    Cancel {
+        #[arg(required_unless_present = "request_id")]
+        task: Option<String>,
+        /// Cancel the task a `run` request made (its id is printed when the request
+        /// timed out or was interrupted); NOT_FOUND = the request made nothing.
+        #[arg(long, conflicts_with = "task")]
+        request_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -499,7 +512,9 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Logout => cloud_cmd::logout(cli.json),
         Cmd::Doctor => cloud_cmd::doctor(cli.json),
         Cmd::List { cloud: true, .. } => cloud_cmd::list(cli.json),
-        Cmd::Cancel { task } => cloud_cmd::cancel(cli.json, &task),
+        Cmd::Cancel { task, request_id } => {
+            cloud_cmd::cancel(cli.json, task.as_deref(), request_id.as_deref())
+        }
         Cmd::Run {
             provider,
             account,
@@ -507,6 +522,7 @@ fn run(cli: Cli) -> Result<i32> {
             estimated_cost_cents,
             repo,
             workspace,
+            request_id,
             command,
         } => cloud_cmd::run(
             cli.json,
@@ -517,6 +533,7 @@ fn run(cli: Cli) -> Result<i32> {
                 estimated_cost_cents,
                 repo,
                 workspace,
+                request_id,
                 command,
             },
         ),

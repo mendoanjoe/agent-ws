@@ -319,8 +319,12 @@ pub fn doctor(json: bool) -> Result<i32> {
             {
                 let (ok, detail) = device_check(a, repo.as_ref());
                 let id = a["id"].as_str().unwrap_or("");
-                let reported = scopes.iter().any(|s| s == "run")
-                    && cloud::call(
+                // Only a key with the doctor scope, bound to this account as its runner
+                // device, may change the account's readiness (the API enforces both).
+                let note = if !scopes.iter().any(|s| s == "doctor") {
+                    " (not reported: this device key lacks the doctor scope)".to_string()
+                } else {
+                    match cloud::call(
                         &s,
                         "POST",
                         &format!("/accounts/{id}/runner-check"),
@@ -328,12 +332,10 @@ pub fn doctor(json: bool) -> Result<i32> {
                         Some(
                             &json!({ "ok": ok, "detail": detail.chars().take(500).collect::<String>() }),
                         ),
-                    )
-                    .is_ok();
-                let note = if reported {
-                    ""
-                } else {
-                    " (not reported: key lacks run scope)"
+                    ) {
+                        Ok(_) => String::new(),
+                        Err(e) => format!(" (not reported: {e:#})"),
+                    }
                 };
                 add(
                     &label,
@@ -370,6 +372,9 @@ pub struct RunOpts {
     pub estimated_cost_cents: Option<u64>,
     pub repo: Option<String>,
     pub workspace: Option<String>,
+    /// Reuse the `client_request_id` of a run whose request timed out: the server answers
+    /// with the task that request made, so the command never runs twice.
+    pub request_id: Option<String>,
     pub command: Vec<String>,
 }
 
@@ -406,6 +411,22 @@ impl Drop for StdoutToStderr {
 
 /// How often a running command checks whether its task was cancelled.
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `POST /tasks` may run a managed command for up to the Worker's 300 s exec timeout
+/// (`EXEC_TIMEOUT_S`), so the CLI waits longer than that, with margin.
+const CREATE_TIMEOUT_S: u32 = 360;
+
+/// How often a running command renews its task's lease (the server's lasts 15 min).
+/// `AGENT_WS_HEARTBEAT_MS` overrides it (tests).
+fn heartbeat_every() -> std::time::Duration {
+    std::env::var("AGENT_WS_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis,
+        )
+}
 
 /// The signal that interrupted `run` (SIGINT/SIGTERM), 0 if none.
 static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -455,6 +476,29 @@ enum Ended {
     Cancelled,
     /// Ctrl-C / SIGTERM here; the command was stopped.
     Interrupted,
+    /// The device lost the task: key revoked (401/403), lease expired or the task
+    /// finished on the server (409), or it is gone (404). The command was stopped.
+    Lost(ErrorCode, String),
+}
+
+/// What a poll or heartbeat error means for the running command: stop it, or keep it
+/// running (a network blip or a 5xx is no reason to kill a command).
+fn lost(e: &anyhow::Error) -> Option<Ended> {
+    let code = agent_ws::error_code(e);
+    let msg = format!("{e:#}");
+    match code {
+        ErrorCode::Unauthorized | ErrorCode::Forbidden => Some(Ended::Lost(
+            code,
+            format!("the device key was rejected ({msg})"),
+        )),
+        ErrorCode::NotFound => Some(Ended::Lost(code, format!("the task is gone ({msg})"))),
+        ErrorCode::Conflict if msg.starts_with("CANCELLED") => Some(Ended::Cancelled),
+        ErrorCode::Conflict => Some(Ended::Lost(
+            code,
+            format!("the task ended on the server ({msg})"),
+        )),
+        _ => None,
+    }
 }
 
 /// Stops the child's whole process group (SIGTERM, then SIGKILL after 2 s) and reaps it.
@@ -516,8 +560,9 @@ fn supervise(
         pump(Box::new(child.stdout.take().context("stdout")?), true),
         pump(Box::new(child.stderr.take().context("stderr")?), false),
     ];
+    let hb_every = heartbeat_every();
     let mut ended = Ended::Ran;
-    let mut last = std::time::Instant::now();
+    let (mut last_poll, mut last_hb) = (std::time::Instant::now(), std::time::Instant::now());
     let status = loop {
         if interrupted() {
             ended = Ended::Interrupted;
@@ -526,12 +571,40 @@ fn supervise(
         if let Some(st) = child.try_wait()? {
             break st;
         }
-        if last.elapsed() >= CANCEL_POLL {
-            last = std::time::Instant::now();
-            if let Ok(t) = cloud::call_within(s, "GET", &format!("/tasks/{id}"), None, 10)
-                && t["state"] == "cancelled"
-            {
-                ended = Ended::Cancelled;
+        // Renew the lease when due, else read the task every CANCEL_POLL. Either answer can
+        // say the command must stop: cancelled, ended or expired on the server, key revoked.
+        let check = if last_hb.elapsed() >= hb_every {
+            last_hb = std::time::Instant::now();
+            Some(("POST", format!("/tasks/{id}/heartbeat")))
+        } else if last_poll.elapsed() >= CANCEL_POLL {
+            last_poll = std::time::Instant::now();
+            Some(("GET", format!("/tasks/{id}")))
+        } else {
+            None
+        };
+        if let Some((method, path)) = check {
+            let body = (method == "POST").then(|| json!({}));
+            // Ok(None) = a Ctrl-C came mid-request: the next turn of the loop handles it.
+            let stop = match cloud::call_until(s, method, &path, body.as_ref(), 10, &interrupted) {
+                Ok(Some(t)) => match t["state"].as_str() {
+                    Some("cancelled") => Some(Ended::Cancelled),
+                    Some("reserved" | "running") | None => None,
+                    Some(other) => Some(Ended::Lost(
+                        ErrorCode::Conflict,
+                        format!(
+                            "the task is already {other}{}",
+                            t["error"]
+                                .as_str()
+                                .map(|e| format!(" ({e})"))
+                                .unwrap_or_default()
+                        ),
+                    )),
+                },
+                Ok(None) => None,
+                Err(e) => lost(&e),
+            };
+            if let Some(why) = stop {
+                ended = why;
                 break stop_group(&mut child)?;
             }
         }
@@ -592,16 +665,38 @@ fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
     Ok((dir, session))
 }
 
+/// Tells the API the command starts now, after every pre-flight check passed (from here a
+/// cancel or lease expiry charges the estimate). False: a Ctrl-C/SIGTERM came after the
+/// reservation, so nothing is started and the caller cancels it uncharged.
+fn begin(s: &Session, id: &str, started: &std::cell::Cell<bool>) -> Result<bool> {
+    if interrupted() {
+        return Ok(false);
+    }
+    cloud::call_within(
+        s,
+        "POST",
+        &format!("/tasks/{id}/start"),
+        Some(&json!({})),
+        30,
+    )
+    .context("start the task")?;
+    started.set(true);
+    Ok(true)
+}
+
 /// Runs the command for a local-runner task; returns (exit code, output, how it ended).
+/// `started` says whether the API was told the command started.
 fn execute(
     s: &Session,
     created: &Value,
     repo: Option<&Repo>,
     ws: &str,
     command: &[String],
+    started: &std::cell::Cell<bool>,
 ) -> Result<(i32, String, Ended)> {
     let account = &created["account"];
     let id = created["task"]["id"].as_str().unwrap_or("");
+    let not_started = || Ok((130, String::new(), Ended::Interrupted));
     match account["provider_id"].as_str().unwrap_or("") {
         "local" => {
             let repo = repo.context(
@@ -613,6 +708,9 @@ fn execute(
                 use_pool: true,
                 ..Default::default()
             })?;
+            if !begin(s, id, started)? {
+                return not_started();
+            }
             let code = repo.exec(ws, command, true)?;
             Ok((
                 code,
@@ -628,10 +726,16 @@ fn execute(
                 cloud::shell_join(command)
             );
             let cmd = cloud::ssh(&cfg("host"), &["-o", "BatchMode=yes"], &remote)?;
+            if !begin(s, id, started)? {
+                return not_started();
+            }
             supervise(cmd, "ssh", s, id)
         }
         "colab" => {
             let (dir, session) = colab_target(account)?;
+            if !begin(s, id, started)? {
+                return not_started();
+            }
             // One argument after `--` is a remote shell line (Colab CLI README), so quote argv into it.
             // Always with `-- CMD` (never interactive or --proxy-mode): that path only
             // resolves an existing session and exits 2 when it is gone; it never creates one.
@@ -655,19 +759,57 @@ fn execute(
     }
 }
 
-/// After Ctrl-C/SIGTERM stopped the command: release the reservation uncharged
-/// (bounded wait), say what is known about the remote state, exit 130.
-fn report_interrupt(s: &Session, id: &str, json: bool) -> Result<i32> {
-    let how = match INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+fn signal_name() -> &'static str {
+    match INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
         libc::SIGTERM => "SIGTERM",
         _ => "Ctrl-C",
-    };
+    }
+}
+
+/// Ctrl-C/SIGTERM while `POST /tasks` was in flight: no task id yet, so print the request
+/// id that finds (and cancels) whatever the request made, and exit 130 at once.
+fn report_unsent(request_id: &str, json: bool) -> Result<i32> {
+    let how = signal_name();
+    let note = format!(
+        "stopped while the task request was in flight; if the API received it, a task exists (a managed command may still be running at its provider). Check or cancel it with `agent-ws cancel --request-id {request_id}`; a reservation that never starts expires with its lease, uncharged"
+    );
+    if json {
+        let out = json!({ "client_request_id": request_id, "state": "unknown", "interrupted": how, "note": note });
+        println!("{}", serde_json::to_string(&out)?);
+    }
+    eprintln!("agent-ws: {how}: request {request_id}: {note}");
+    Ok(130)
+}
+
+/// What a cancel answer means for the bill.
+fn cancel_note(t: &Value) -> String {
+    if t["started_at"].is_null() {
+        return "stopped before the command started; reservation released, nothing charged".into();
+    }
+    match t["cost_cents"].as_i64() {
+        Some(0) => "command stopped; reservation released, nothing charged".into(),
+        c => format!(
+            "command stopped after it started; task cancelled and its estimate charged ({})",
+            c.map_or("unknown".into(), |c| format!("{c} cents"))
+        ),
+    }
+}
+
+/// After Ctrl-C/SIGTERM (the command stopped, or never started): cancel the task (bounded
+/// wait; uncharged unless the command had started), say what is known, exit 130.
+fn report_interrupt(s: &Session, id: &str, started: bool, json: bool) -> Result<i32> {
+    let how = signal_name();
     let get = || cloud::call_within(s, "GET", &format!("/tasks/{id}"), None, 10);
     let unreachable = |e: anyhow::Error| {
+        let expiry = if started {
+            "otherwise its lease (15 min without heartbeats) expires it and charges its estimate, since the command had started"
+        } else {
+            "otherwise its lease expires it, uncharged (the command never started)"
+        };
         (
             json!({ "id": id, "state": "unknown" }),
             format!(
-                "command stopped, but the cloud API could not be reached ({e:#}), so the task may still hold its reservation; run `agent-ws cancel {id}` once it is reachable, otherwise its 2 h lease expires it, uncharged"
+                "command stopped, but the cloud API could not be reached ({e:#}), so the task may still hold its reservation; run `agent-ws cancel {id}` once it is reachable, {expiry}"
             ),
         )
     };
@@ -679,10 +821,10 @@ fn report_interrupt(s: &Session, id: &str, json: bool) -> Result<i32> {
         10,
     );
     let (mut task, note) = match cancel {
-        Ok(t) => (
-            t,
-            "command stopped; reservation released, nothing charged".into(),
-        ),
+        Ok(t) => {
+            let note = cancel_note(&t);
+            (t, note)
+        }
         // Already finished or cancelled elsewhere: settled once by the server, nothing to release.
         Err(e)
             if matches!(
@@ -724,22 +866,50 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
             ));
         }
     };
+    let request_id = match o.request_id {
+        Some(r) => {
+            cloud::check_request_id(&r)?;
+            r
+        }
+        None => cloud::request_id()?,
+    };
+    // Derived from the request id, so a retry with the same --request-id is the same request.
     let ws = o.workspace.unwrap_or_else(|| {
-        format!(
-            "cloud-{:06x}",
-            std::process::id()
-                ^ (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.subsec_nanos())
-                    & 0xffffff)
-        )
+        let tag: String = request_id
+            .trim_start_matches("req_")
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(12)
+            .collect();
+        format!("cloud-{tag}")
     });
     let req = json!({
         "repo": repo_id, "workspace": ws, "command": o.command,
         "provider": o.provider, "account": o.account, "allow_paid": o.allow_paid,
-        "estimated_cost_cents": o.estimated_cost_cents,
+        "estimated_cost_cents": o.estimated_cost_cents, "client_request_id": request_id,
     });
-    let created = cloud::call(&s, "POST", "/tasks", Some(&req))?;
+    // Installed before the request, so a Ctrl-C/SIGTERM from here on is always handled:
+    // never a silent exit between the reservation and the command. Held until this function
+    // returns, so a second Ctrl-C during cleanup is also caught.
+    let mut interrupts = Some(InterruptGuard::new());
+    let created = match cloud::call_until(
+        &s,
+        "POST",
+        "/tasks",
+        Some(&req),
+        CREATE_TIMEOUT_S,
+        &interrupted,
+    ) {
+        Ok(Some(v)) => v,
+        Ok(None) => return report_unsent(&request_id, json),
+        // Timeout, dropped connection or 5xx: the task may exist. Say how to find it.
+        Err(e) if agent_ws::error_code(&e) == ErrorCode::Unavailable => {
+            return Err(e.context(format!(
+                "task request {request_id} may have reached the API: check or cancel what it made with `agent-ws cancel --request-id {request_id}`, or retry the same run with `--request-id {request_id}` (it never runs twice)"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     let task = &created["task"];
     let id = task["id"].as_str().unwrap_or("").to_string();
     let label = format!(
@@ -747,27 +917,48 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         created["account"]["provider_id"].as_str().unwrap_or(""),
         created["account"]["name"].as_str().unwrap_or("")
     );
+    // Interrupted after the reservation, before anything started: cancel it uncharged.
+    if interrupted() {
+        return report_interrupt(&s, &id, false, json);
+    }
+    let state = task["state"].as_str().unwrap_or("");
 
     let done = if task["runner"] == "managed" {
         if !json {
             print!("{}", task["output_tail"].as_str().unwrap_or(""));
         }
+        if matches!(state, "reserved" | "running") {
+            eprintln!(
+                "agent-ws: task {id} (request {request_id}) is still running at the provider; check it again with the same --request-id"
+            );
+        }
+        task.clone()
+    } else if state != "reserved" {
+        // A retried request whose task already started or ended: never run it twice.
+        eprintln!(
+            "agent-ws: request {request_id} already made task {id} ({state}); not running it again"
+        );
         task.clone()
     } else {
         let provider = created["account"]["provider_id"].as_str().unwrap_or("");
-        // The local provider keeps its own Ctrl-C handling (exec ignores it, the command gets it).
-        // Held until this function returns, so a second Ctrl-C during cleanup is also caught.
-        let interrupts = matches!(provider, "ssh" | "colab").then(InterruptGuard::new);
+        if provider == "local" {
+            // The local provider keeps its own Ctrl-C handling (exec ignores it, the command gets it).
+            drop(interrupts.take());
+            if interrupted() {
+                return report_interrupt(&s, &id, false, json);
+            }
+        }
+        let started = std::cell::Cell::new(false);
         let ran = {
             let _guard = json.then(StdoutToStderr::new);
-            execute(&s, &created, repo.as_ref(), &ws, &o.command)
+            execute(&s, &created, repo.as_ref(), &ws, &o.command, &started)
         };
         if interrupts.is_some() && interrupted() {
-            return report_interrupt(&s, &id, json);
+            return report_interrupt(&s, &id, started.get(), json);
         }
         let (code, output) = match ran {
             Ok((_, _, Ended::Cancelled | Ended::Interrupted)) => {
-                // Cancelled elsewhere: the reservation is already released; nothing to report.
+                // Cancelled elsewhere: the server already released (and charged) it once.
                 let t = cloud::call(&s, "GET", &format!("/tasks/{id}"), None)?;
                 if json {
                     println!("{}", serde_json::to_string(&t)?);
@@ -776,10 +967,23 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
                 }
                 return Ok(130);
             }
+            Ok((_, _, Ended::Lost(code, why))) => {
+                return Err(coded_err(
+                    code,
+                    format!("command stopped: {why}; task {id}"),
+                ));
+            }
             Ok((c, out, Ended::Ran)) => (c, out),
             Err(e) => {
-                // It never started (gate, missing tool, bad config): release it uncharged.
-                let _ = cloud::call(&s, "POST", &format!("/tasks/{id}/cancel"), Some(&json!({})));
+                // It never ran (a gate, a missing tool, bad config, the session vanished):
+                // release it uncharged, even if the start was already recorded.
+                let _ = cloud::call_within(
+                    &s,
+                    "POST",
+                    &format!("/tasks/{id}/cancel"),
+                    Some(&json!({ "never_ran": true })),
+                    10,
+                );
                 return Err(e);
             }
         };
@@ -805,8 +1009,30 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
     Ok(code)
 }
 
-pub fn cancel(json: bool, task: &str) -> Result<i32> {
+/// Cancels a task by id, or the task a request made (`--request-id`, e.g. after a timeout).
+pub fn cancel(json: bool, task: Option<&str>, request_id: Option<&str>) -> Result<i32> {
     let s = cloud::require()?;
+    let task = match (task, request_id) {
+        (Some(t), None) => t.to_string(),
+        (None, Some(r)) => {
+            cloud::check_request_id(r)?;
+            let found = cloud::call(&s, "GET", &format!("/tasks?client_request_id={r}"), None)?;
+            found[0]["id"].as_str().map(str::to_string).ok_or_else(|| {
+                coded_err(
+                    ErrorCode::NotFound,
+                    format!(
+                        "no task was made for request {r}: nothing to cancel, and retrying the run with --request-id {r} is safe"
+                    ),
+                )
+            })?
+        }
+        _ => {
+            return Err(coded_err(
+                ErrorCode::InvalidInput,
+                "pass a TASK_ID or --request-id ID",
+            ));
+        }
+    };
     let t = cloud::call(
         &s,
         "POST",
@@ -816,8 +1042,56 @@ pub fn cancel(json: bool, task: &str) -> Result<i32> {
     print(json, &t, |t| {
         println!(
             "task {} {}",
-            t["id"].as_str().unwrap_or(task),
+            t["id"].as_str().unwrap_or(&task),
             t["state"].as_str().unwrap_or("")
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_definite_answers_stop_a_running_command() {
+        let e = |code, msg: &str| coded_err(code, msg.to_string());
+        let stops = |code, msg: &str| lost(&e(code, msg));
+        assert!(matches!(
+            stops(ErrorCode::Unauthorized, "UNAUTHORIZED: sign in"),
+            Some(Ended::Lost(ErrorCode::Unauthorized, _))
+        ));
+        assert!(matches!(
+            stops(ErrorCode::Forbidden, "FORBIDDEN: x"),
+            Some(Ended::Lost(..))
+        ));
+        assert!(matches!(
+            stops(
+                ErrorCode::Conflict,
+                "CONFLICT: task is failed (lease expired)"
+            ),
+            Some(Ended::Lost(ErrorCode::Conflict, _))
+        ));
+        assert_eq!(
+            stops(ErrorCode::Conflict, "CANCELLED: task is cancelled"),
+            Some(Ended::Cancelled)
+        );
+        assert!(matches!(
+            stops(ErrorCode::NotFound, "NOT_FOUND: no task"),
+            Some(Ended::Lost(..))
+        ));
+        // A network blip or a 5xx keeps the command running.
+        assert_eq!(stops(ErrorCode::Unavailable, "cannot reach"), None);
+        assert_eq!(stops(ErrorCode::Internal, "INTERNAL"), None);
+    }
+
+    #[test]
+    fn cancel_notes_say_what_was_charged() {
+        let note = |t: Value| cancel_note(&t);
+        assert!(
+            note(json!({ "started_at": null, "cost_cents": null })).contains("nothing charged")
+        );
+        assert!(note(json!({ "started_at": 1, "cost_cents": 0 })).contains("nothing charged"));
+        assert!(note(json!({ "started_at": 1, "cost_cents": 50 })).contains("charged (50 cents)"));
+        assert!(note(json!({ "started_at": 1, "cost_cents": null })).contains("charged (unknown)"));
+    }
 }

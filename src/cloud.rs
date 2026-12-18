@@ -2,7 +2,8 @@
 //! device key every local command works as before.
 //!
 //! HTTP goes through the system `curl`, so the crate gains no TLS stack. The
-//! key reaches curl on stdin (`-H @-`), never in argv where `ps` shows it.
+//! key reaches curl on fd 3 (`-H @/dev/fd/3`) and a JSON body on stdin
+//! (`--data-binary @-`): neither is ever in argv, where `ps` shows it.
 //! The key comes from `AGENT_WS_API_KEY` (e.g. `sv run -- agent-ws ...`) or
 //! from `~/.agent-ws/cloud.json`, written 0600 by `agent-ws login`.
 
@@ -62,7 +63,11 @@ pub fn load() -> Result<Option<Session>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let url = env("AGENT_WS_API_URL").or_else(|| file.as_ref().map(|f| f.url.clone()));
+    // Every source is checked before any request can carry the key over plain http.
+    let url = env("AGENT_WS_API_URL")
+        .or_else(|| file.as_ref().map(|f| f.url.clone()))
+        .map(|u| normalize_url(&u))
+        .transpose()?;
     if let (Some(key), Some(url)) = (env("AGENT_WS_API_KEY"), url.clone()) {
         return Ok(Some(Session {
             url,
@@ -70,11 +75,14 @@ pub fn load() -> Result<Option<Session>> {
             source: "env",
         }));
     }
-    Ok(file.filter(|f| !f.key.is_empty()).map(|f| Session {
-        url: url.unwrap_or(f.url),
-        key: f.key,
-        source: "file",
-    }))
+    Ok(file
+        .filter(|f| !f.key.is_empty())
+        .zip(url)
+        .map(|(f, url)| Session {
+            url,
+            key: f.key,
+            source: "file",
+        }))
 }
 
 pub fn require() -> Result<Session> {
@@ -123,16 +131,76 @@ fn load_file(path: &Path) -> Option<Session> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// The API base URL, trimmed. `https://` for any host; plain `http://` only for the exact
+/// loopback hosts `localhost`, `127.0.0.1` and `[::1]` (optional port), so a device key is
+/// never sent in clear text: `http://localhost.evil.com` or `http://localhost@evil.com` fail.
 pub fn normalize_url(url: &str) -> Result<String> {
     let u = url.trim().trim_end_matches('/');
-    let local = u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost");
-    if !(u.starts_with("https://") || local) {
-        return Err(coded_err(
+    let bad = || {
+        coded_err(
             ErrorCode::InvalidInput,
-            "API URL must start with https:// (http:// only for localhost)",
-        ));
+            format!(
+                "API URL {u:?} must be https://HOST (plain http:// only for localhost, 127.0.0.1 or [::1])"
+            ),
+        )
+    };
+    let (scheme, rest) = u.split_once("://").ok_or_else(bad)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(bad());
+    }
+    match scheme {
+        "https" => {}
+        "http" => {
+            let (host, port) = match authority.find(']') {
+                Some(i) if authority.starts_with('[') => authority.split_at(i + 1),
+                _ => authority.split_at(authority.find(':').unwrap_or(authority.len())),
+            };
+            let port_ok = port.is_empty()
+                || port
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") || !port_ok {
+                return Err(bad());
+            }
+        }
+        _ => return Err(bad()),
     }
     Ok(u.to_string())
+}
+
+/// A fresh `client_request_id` for `POST /tasks` (128 random bits).
+pub fn request_id() -> Result<String> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .context("read /dev/urandom")?;
+    Ok(format!(
+        "req_{}",
+        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    ))
+}
+
+/// A request id the server accepts (also safe to put in a query string as is).
+pub fn check_request_id(id: &str) -> Result<()> {
+    let ok = (8..=80).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(coded_err(
+            ErrorCode::InvalidInput,
+            format!("request id {id:?} must be 8-80 of A-Z a-z 0-9 _ -"),
+        ))
+    }
 }
 
 /// One API call. Errors carry the server's code in the message and a mapped ErrorCode.
@@ -148,7 +216,31 @@ pub fn call_within(
     body: Option<&Value>,
     max_secs: u32,
 ) -> Result<Value> {
-    let url = format!("{}{API_PREFIX}{path}", s.url);
+    Ok(call_until(s, method, path, body, max_secs, &|| false)?.unwrap_or(Value::Null))
+}
+
+/// [`call_within`] that also gives up as soon as `stop()` is true (checked every 20 ms):
+/// then curl is killed and the answer is `None`; the request may or may not have arrived.
+/// curl runs in its own process group, so a terminal Ctrl-C reaches only agent-ws, which
+/// decides what to stop (a cleanup request is not killed by a second Ctrl-C).
+pub fn call_until(
+    s: &Session,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    max_secs: u32,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Value>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let base = normalize_url(&s.url)?;
+    let url = format!("{base}{API_PREFIX}{path}");
+    // The key goes in on fd 3 through a pipe; it is far below the pipe buffer, so it is
+    // written and closed before curl starts.
+    let (header, mut header_w) = std::io::pipe().context("pipe for curl")?;
+    header_w.write_all(format!("authorization: Bearer {}\n", s.key).as_bytes())?;
+    drop(header_w);
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -157,44 +249,86 @@ pub fn call_within(
         "-X",
         method,
         "-H",
-        "@-",
+        "@/dev/fd/3",
         "-H",
         "accept: application/json",
     ]);
-    if let Some(b) = body {
+    if body.is_some() {
         cmd.args([
             "-H",
             "content-type: application/json",
             "--data-binary",
-            &b.to_string(),
+            "@-",
         ]);
     }
     cmd.args(["-w", "\n%{http_code}", &url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let fd = header.as_raw_fd();
+    // SAFETY: only async-signal-safe dup2/fcntl between fork and exec. dup2 leaves the new
+    // fd 3 without close-on-exec; if the pipe already is fd 3, clear the flag instead.
+    unsafe {
+        cmd.pre_exec(move || {
+            let r = if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, 3)
+            };
+            if r < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd
         .spawn()
         .context("run curl (needed for cloud commands)")?;
-    child
-        .stdin
-        .take()
-        .context("curl stdin")?
-        .write_all(format!("authorization: Bearer {}\n", s.key).as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
+    drop(header);
+    let mut stdin = child.stdin.take().context("curl stdin")?;
+    if let Some(b) = body {
+        // A curl that exits early (cannot connect) closes the pipe: its own error says why.
+        let _ = stdin.write_all(b.to_string().as_bytes());
+    }
+    drop(stdin);
+    let read = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.read_to_end(&mut v);
+            v
+        })
+    };
+    let out = read(Box::new(child.stdout.take().context("curl stdout")?));
+    let err = read(Box::new(child.stderr.take().context("curl stderr")?));
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let (stdout, stderr) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    if !status.success() {
+        let why = String::from_utf8_lossy(&stderr);
         return Err(coded_err(
             ErrorCode::Unavailable,
             format!("cannot reach {}: {}", s.url, why.trim()),
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let (body, status) = text.rsplit_once('\n').unwrap_or(("", &text));
     let status: u16 = status.trim().parse().unwrap_or(0);
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     if (200..300).contains(&status) {
-        return Ok(v);
+        return Ok(Some(v));
     }
     let code = v["code"].as_str().unwrap_or("INTERNAL");
     let msg = v["error"]
@@ -376,10 +510,64 @@ mod tests {
     }
 
     #[test]
-    fn urls_need_https_except_localhost() {
-        assert!(normalize_url("http://example.com").is_err());
-        assert_eq!(normalize_url("https://x.dev/").unwrap(), "https://x.dev");
-        assert!(normalize_url("http://127.0.0.1:8787").is_ok());
+    fn urls_need_https_except_exact_loopback() {
+        assert_eq!(normalize_url(" https://x.dev/ ").unwrap(), "https://x.dev");
+        for ok in [
+            "https://agent-ws.example.workers.dev",
+            "https://x.dev:8443/base",
+            "http://127.0.0.1:8787",
+            "http://localhost",
+            "http://localhost:8787/",
+            "http://[::1]:8787",
+            "http://[::1]",
+        ] {
+            assert!(normalize_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://example.com",
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:8787",
+            "http://127.0.0.1.nip.io",
+            "http://127.0.0.10",
+            "http://localhost@evil.com",
+            "http://evil.com@localhost",
+            "https://user:pw@x.dev",
+            "http://[::1].evil.com",
+            "http://localhost:80x",
+            "http://localhost:",
+            "http://",
+            "https://",
+            "ftp://localhost",
+            "HTTP://localhost",
+            "localhost:8787",
+            "http://local host",
+        ] {
+            let e = normalize_url(bad).unwrap_err();
+            assert_eq!(crate::error_code(&e), ErrorCode::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bad_url_is_refused_before_curl_runs() {
+        // An unroutable https host would be a network error; the http one must fail first.
+        let s = Session {
+            url: "http://localhost.evil.com".into(),
+            key: "aws_k".into(),
+            source: "env",
+        };
+        let e = call(&s, "GET", "/me", None).unwrap_err();
+        assert_eq!(crate::error_code(&e), ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn request_ids_are_random_and_accepted() {
+        let (a, b) = (request_id().unwrap(), request_id().unwrap());
+        assert_ne!(a, b);
+        assert!(a.starts_with("req_") && a.len() == 36);
+        check_request_id(&a).unwrap();
+        for bad in ["short", "has space x", "a/b/c/d/e", "x?y=1&z=2"] {
+            assert!(check_request_id(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
