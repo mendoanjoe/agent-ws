@@ -1,0 +1,4 @@
+{
+  "device": { "id": "dev_01example", "name": "work-laptop", "key_prefix": "aws_Ab12", "scopes": ["read", "run"], "created_at": 1765000000000, "last_used_at": null, "revoked_at": null },
+  "key": "aws_EXAMPLE_NOT_A_REAL_KEY"
+}

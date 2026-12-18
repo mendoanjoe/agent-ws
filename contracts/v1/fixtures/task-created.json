@@ -1,0 +1,9 @@
+{
+  "task": {
+    "id": "tsk_01example", "device_id": "dev_01example", "account_id": "acc_01local", "provider_id": "local",
+    "repo": "github.com/acme/web", "workspace": "fix-login", "command": ["npm", "test"], "state": "reserved", "runner": "local",
+    "exit_code": null, "output_tail": "", "error": null, "cost_cents": null, "created_at": 1765000000000, "finished_at": null
+  },
+  "account": { "id": "acc_01local", "name": "laptop", "provider_id": "local", "config": {} },
+  "runner_env": {}
+}
