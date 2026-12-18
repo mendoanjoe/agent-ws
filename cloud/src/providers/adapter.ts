@@ -36,6 +36,8 @@ export interface Adapter {
 }
 
 export class ProviderDown extends Error {}
+/** The request was sent but no answer came in time: the command may have run (charge the bound). */
+export class ProviderNoAnswer extends Error {}
 
 /** Worker bindings and settings that are never a provider credential. */
 const NOT_SECRETS = new Set(["BOOTSTRAP_TOKEN", "DB", "ASSETS", "RUNNER_LEASE_MS"]);
@@ -74,6 +76,8 @@ export type Auth = "bearer" | "x-api-key";
 
 /** Default per-command timeout, inside every provider's documented maximum. */
 export const EXEC_TIMEOUT_S = 300;
+/** Every provider fetch is aborted after this, in case a provider ignores its own timeout. */
+export const FETCH_TIMEOUT_MS = (EXEC_TIMEOUT_S + 10) * 1000;
 
 const authHeader = (a: AccountCtx, auth: Auth): Record<string, string> =>
   auth === "x-api-key" ? { "x-api-key": a.secret ?? "" } : { authorization: `Bearer ${a.secret ?? ""}` };
@@ -101,8 +105,12 @@ export async function call(a: AccountCtx, url: string, auth: Auth, body?: unknow
       method: body === undefined ? "GET" : "POST",
       headers: { ...authHeader(a, auth), accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-  } catch {
+  } catch (e) {
+    if ((e as Error)?.name === "TimeoutError") {
+      throw new ProviderNoAnswer(`${host}: no answer within ${FETCH_TIMEOUT_MS / 1000} s`);
+    }
     throw new ProviderDown(`cannot reach ${host}`);
   }
   if (!res.ok) throw new ProviderDown(await why(res, host));
@@ -124,7 +132,7 @@ export async function targetVerify(
   try {
     body = (await (await call(a, t.url(encodeURIComponent(id)), t.auth)).json()) as Record<string, unknown>;
   } catch (e) {
-    return { status: "error", detail: e instanceof ProviderDown ? e.message : "unreadable provider response", balance_cents: null };
+    return { status: "error", detail: e instanceof ProviderDown || e instanceof ProviderNoAnswer ? e.message : "unreadable provider response", balance_cents: null };
   }
   const state = String(t.state(body) ?? "unknown");
   if (t.ready.includes(state)) return { status: "ready", detail: `${t.field} ${id} is ${state}`, balance_cents: null };

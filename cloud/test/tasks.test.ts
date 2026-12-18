@@ -168,3 +168,40 @@ test("unverified accounts are never picked", async () => {
   assert.match(r.body.error, /colab-1.*not ready \(unverified\)/);
   assert.match(r.body.error, /fresh.*not ready \(unverified\)/);
 });
+
+test("Edit → Save of safe fields keeps a local-runner account verified; identity, target or access changes reset it", async () => {
+  const o = await ownerApp();
+  const d = await o.device("laptop");
+  const run = (provider: string, workspace: string) => o.call("POST", "/tasks", { key: d.key, body: runReq({ provider, workspace, estimated_cost_cents: 10 }) });
+  const ssh = await readyLocal(o, { cost_cap_cents: 1000, config: { host: "box", workdir: "/w" } }, "ssh");
+  const local = await readyLocal(o);
+  // What the dashboard's Edit form sends: every field, the unchanged ones too (config with
+  // its keys in another order).
+  const form = (a: any, change: Record<string, unknown>) => ({
+    name: a.name, priority: a.priority, config: Object.fromEntries(Object.entries(a.config).reverse()), repo_allowlist: a.repo_allowlist,
+    max_concurrency: a.max_concurrency, daily_job_limit: a.daily_job_limit, cost_cap_cents: a.cost_cap_cents, ...change,
+  });
+  for (const [a, change] of [
+    [ssh, { cost_cap_cents: 3000 }],
+    [ssh, { priority: 7, spent_cents: 0 }],
+    [ssh, { enabled: true, max_concurrency: 3, daily_job_limit: 50 }],
+    [ssh, { config: { workdir: "/w", host: "box" } }],
+    [local, { priority: 1, cost_cap_cents: null }],
+  ] as [any, Record<string, unknown>][]) {
+    const r = await o.as("PATCH", `/accounts/${a.id}`, form(a, change));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.status, "ready", `${a.provider_id} ${JSON.stringify(change)} keeps it verified`);
+  }
+  // Runs at once, no doctor needed.
+  assert.equal((await run("ssh", "after-cap")).status, 201);
+  assert.equal((await run("local", "after-prio")).status, 201);
+
+  for (const change of [{ config: { host: "other-box", workdir: "/w" } }, { config: { host: "box", workdir: "/srv" } }, { name: "renamed" }, { repo_allowlist: ["github.com/acme/*", "github.com/other/*"] }, { runner_device_id: d.id }]) {
+    await o.as("POST", `/accounts/${ssh.id}/runner-check`, { ok: true, detail: "rechecked" });
+    const now = (await o.as("GET", "/accounts")).body.find((x: any) => x.id === ssh.id);
+    const r = await o.as("PATCH", `/accounts/${ssh.id}`, form(now, change));
+    assert.equal(r.body.status, "unverified", `${JSON.stringify(change)} resets verification`);
+    const blocked = await run("ssh", `after-${Object.keys(change)[0]}`);
+    assert.equal(blocked.body.code, "FORBIDDEN", "runs wait for doctor / re-verify");
+  }
+});

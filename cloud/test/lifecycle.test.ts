@@ -114,8 +114,8 @@ test("start: one wins, only the reserving device, never after cancel; pre-start 
   assert.ok(d.key);
 });
 
-test("post-start cancel charges the estimate once; never_ran from the runner device releases it uncharged", async () => {
-  const { o, run, post, account } = await sshWorld();
+test("post-start cancel charges the estimate once; never_ran is refused once the server recorded the start", async () => {
+  const { o, d, run, post, account } = await sshWorld();
   const t = (await run()).body.task;
   await post(t.id, "start");
   const c = await post(t.id, "cancel");
@@ -136,14 +136,70 @@ test("post-start cancel charges the estimate once; never_ran from the runner dev
   assert.equal((await o.as("POST", `/tasks/${w.id}/cancel`, { never_ran: true })).status, 400, "only the runner device reports never_ran");
   assert.equal((await post(w.id, "cancel")).body.cost_cents, null, "not started: uncharged");
 
-  // The runner says the command never ran (e.g. the Colab session vanished): uncharged.
+  // never_ran before start: uncharged (same as a plain pre-start cancel).
+  const pre = (await run()).body.task;
+  const ok = await post(pre.id, "cancel", { never_ran: true });
+  assert.deepEqual([ok.status, ok.body.state, ok.body.cost_cents], [200, "cancelled", null]);
+  assert.match(ok.body.error, /before start: the runner reported the command never ran/);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [100, 0]);
+
+  // never_ran after the server recorded the start: 409, the task stays running and charged
+  // once by whatever ends it (here a plain cancel at the bound).
   const v = (await run()).body.task;
   await post(v.id, "start");
   const nr = await post(v.id, "cancel", { never_ran: true });
-  assert.equal(nr.body.state, "cancelled");
-  assert.equal(nr.body.cost_cents, null);
-  assert.match(nr.body.error, /never ran/);
-  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [100, 0]);
+  assert.equal(nr.status, 409);
+  assert.match(nr.body.error, /recorded this task's start, so never_ran is refused/);
+  const still = (await o.call("GET", `/tasks/${v.id}`, { key: d.key })).body;
+  assert.deepEqual([still.state, still.cost_cents], ["running", null]);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [100, 50]);
+  assert.equal((await post(v.id, "cancel")).body.cost_cents, 50);
+  assert.equal((await post(v.id, "cancel", { never_ran: true })).status, 409, "a replayed cancel after settlement changes nothing");
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [150, 0]);
+
+  // never_ran after a result settled the task: 409, no second charge, no refund.
+  const r = (await run()).body.task;
+  await post(r.id, "start");
+  assert.equal((await post(r.id, "result", { exit_code: 0, output_tail: "" })).body.cost_cents, 50);
+  assert.equal((await post(r.id, "cancel", { never_ran: true })).status, 409);
+  assert.equal((await post(r.id, "cancel")).status, 409);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [200, 0]);
+});
+
+test("cancel races: concurrent cancels, never_ran vs /start, and replays settle exactly once", async () => {
+  const { o, run, post, account } = await sshWorld();
+  const spent = async () => (await account()).spent_cents;
+
+  // Two concurrent cancels of a started task: one wins and charges once, the other is 409.
+  const a = (await run()).body.task;
+  await post(a.id, "start");
+  const both = await Promise.all([post(a.id, "cancel"), post(a.id, "cancel")]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(await spent(), 50);
+
+  // never_ran racing /start, many times: either the cancel came first (uncharged, start
+  // refused) or the start did (never_ran refused, task running). Never a free post-start cancel.
+  let expected = 50;
+  for (let i = 0; i < 12; i++) {
+    const t = (await run()).body.task;
+    const [s, c] = i % 2 ? await Promise.all([post(t.id, "start"), post(t.id, "cancel", { never_ran: true })]) : (await Promise.all([post(t.id, "cancel", { never_ran: true }), post(t.id, "start")])).reverse();
+    const row = o.DB.db.prepare("SELECT state, started_at, cost_cents FROM tasks WHERE id = ?").get(t.id) as any;
+    if (c.status === 200) {
+      assert.equal(s.status, 409, "a cancelled task cannot start");
+      assert.deepEqual([row.state, row.started_at, row.cost_cents], ["cancelled", null, null]);
+    } else {
+      assert.equal(s.status, 200);
+      assert.equal(c.status, 409);
+      assert.equal(row.state, "running");
+      assert.ok(row.started_at != null);
+      // The runner then ends it the honest way: charged once.
+      assert.equal((await post(t.id, "cancel")).body.cost_cents, 50);
+      expected += 50;
+    }
+    assert.equal(await spent(), expected);
+  }
+  assert.equal((await account()).reserved_cents, 0);
+  assert.equal(count(o, "SELECT count(*) AS n FROM tasks WHERE state = 'cancelled' AND started_at IS NOT NULL AND cost_cents IS NULL"), 0, "no free cancel after start");
 });
 
 test("post-start lease expiry charges the estimate; free local tasks stay 0", async () => {
@@ -206,4 +262,75 @@ test("heartbeats keep a running task's lease past its TTL; expiry, cancel and re
   const gone = await post(r.id, "heartbeat");
   assert.equal(gone.status, 401);
   assert.equal(gone.body.code, "UNAUTHORIZED");
+});
+
+/** A verified, capped freestyle account whose exec the test controls. */
+async function managedWorld(exec: (init?: RequestInit) => Promise<Response>) {
+  let execs = 0;
+  const o = await ownerApp({ FREESTYLE_KEY: "fs-secret-value" }, async (u, init) => {
+    if (String(u).endsWith("/exec-await")) {
+      execs++;
+      return exec(init);
+    }
+    return Response.json({ state: "running" });
+  });
+  const d = await o.device("laptop");
+  const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, cost_cap_cents: 500, repo_allowlist: ["github.com/acme/*"] });
+  assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready");
+  const go = () => o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true, estimated_cost_cents: 20, client_request_id: CRID }) });
+  const account = async () => (await o.as("GET", "/accounts")).body.find((a: any) => a.id === acc.id);
+  return { o, d, go, account, execs: () => execs };
+}
+
+test("managed: a handler cut off mid-exec is recovered by the lease sweep, settled once, never re-run", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const { o, d, go, account, execs } = await managedWorld(async () => {
+    await gate;
+    return Response.json({ state: "running", statusCode: 0, stdout: "late\n", stderr: "" });
+  });
+  // The client disconnects and the runtime stops the handler: modelled as a request nobody
+  // awaits whose provider answer only arrives after the lease ran out.
+  const cutOff = go();
+  while (execs() < 1) await sleep(5);
+  const id = (o.DB.db.prepare("SELECT id FROM tasks").get() as { id: string }).id;
+  assert.equal((await o.call("GET", `/tasks/${id}`, { key: d.key })).body.state, "running");
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [0, 20]);
+
+  // Lease runs out (no settle came): the next read sweeps it, charging the bound once.
+  o.DB.db.prepare("UPDATE resources SET lease_expires_at = 0 WHERE task_id = ?").run(id);
+  const swept = (await o.call("GET", `/tasks/${id}`, { key: d.key })).body;
+  assert.deepEqual([swept.state, swept.cost_cents], ["failed", 20]);
+  assert.match(swept.error, /lease expired after the command started/);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [20, 0]);
+
+  // A client retry with the same request id gets the settled task: no second exec.
+  const retry = await go();
+  assert.deepEqual([retry.status, retry.body.task.id, retry.body.task.state], [200, id, "failed"]);
+  assert.equal(execs(), 1);
+
+  // The late provider answer (a handler that did survive) changes nothing: settle is conditional.
+  release();
+  await cutOff;
+  const after = (await o.call("GET", `/tasks/${id}`, { key: d.key })).body;
+  assert.deepEqual([after.state, after.cost_cents, after.output_tail], ["failed", 20, ""]);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [20, 0]);
+  assert.equal(execs(), 1, "never re-dispatched");
+});
+
+test("managed: every provider fetch carries a ~310 s abort; a timeout charges the bound once", async () => {
+  let signal: AbortSignal | undefined;
+  const { o, go, account, execs } = await managedWorld(async (init) => {
+    signal = init?.signal ?? undefined;
+    throw new DOMException("The operation timed out.", "TimeoutError");
+  });
+  const r = await go();
+  assert.ok(signal instanceof AbortSignal, "the exec fetch has an abort signal");
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.deepEqual([r.body.task.state, r.body.task.cost_cents], ["failed", 20]);
+  assert.match(r.body.task.error, /no answer within 310 s; the command may have run, charged the estimate/);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [20, 0]);
+  assert.equal((await go()).body.task.id, r.body.task.id);
+  assert.equal(execs(), 1);
+  assert.equal(count(o, "SELECT count(*) AS n FROM tasks"), 1);
 });

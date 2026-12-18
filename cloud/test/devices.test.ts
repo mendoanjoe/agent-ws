@@ -77,7 +77,8 @@ test("changing credentials resets verification; delete keeps history", async () 
   const o = await ownerApp();
   const d = await o.device("d");
   const acc = await readyLocal(o);
-  const r = await o.as("PATCH", `/accounts/${acc.id}`, { config: {} });
+  assert.equal((await o.as("PATCH", `/accounts/${acc.id}`, { config: {} })).body.status, "ready", "the same config is no change");
+  const r = await o.as("PATCH", `/accounts/${acc.id}`, { runner_device_id: d.id });
   assert.equal(r.body.status, "unverified");
   const free = await o.account({ provider_id: "local", name: "unused" });
   assert.equal((await o.as("DELETE", `/accounts/${free.id}`)).body.deleted, true);

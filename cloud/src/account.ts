@@ -125,12 +125,30 @@ export async function createAccount(c: Ctx): Promise<Response> {
   return json(await getAccount(c, id), 201);
 }
 
+const asIs = (v: unknown) => String(v ?? "");
+/** Stored JSON config without empty values, keys sorted: `{a:"1",b:""}` equals `{a:"1"}`. */
+const canonicalConfig = (v: unknown) =>
+  JSON.stringify(Object.entries(JSON.parse(String(v ?? "{}")) as Record<string, string>).filter(([, x]) => x !== "").sort(([a], [b]) => (a < b ? -1 : 1)));
+/** The columns a verification depends on, each with how to compare it. */
+const VERIFIED_AS: Record<string, (v: unknown) => string> = {
+  name: asIs,
+  secret_ref: asIs,
+  config: canonicalConfig,
+  repo_allowlist: asIs,
+  runner_device_id: asIs,
+};
+
 export async function updateAccount(c: Ctx, id: string): Promise<Response> {
   const a = await getAccount(c, id);
   const f = fields(await body(c.req), adapterFor(a.provider_id));
   await checkRunnerDevice(c, f);
-  // Changing how we reach the provider, or who checks it, invalidates the last verification.
-  if ("secret_ref" in f || "config" in f || "runner_device_id" in f) Object.assign(f, { status: "unverified", status_detail: "settings changed; verify again", verified_at: null });
+  // A change to what was verified (identity, target, credentials, repos, who checks it)
+  // invalidates the verification. Caps, spend, priority, limits and enabled do not: the
+  // dashboard always sends every field, so compare values, not presence.
+  const verified = await c.env.DB.prepare("SELECT name, secret_ref, config, repo_allowlist, runner_device_id FROM accounts WHERE id = ?").bind(id).first<Record<string, unknown>>();
+  if (Object.keys(VERIFIED_AS).some((k) => k in f && VERIFIED_AS[k](f[k]) !== VERIFIED_AS[k](verified?.[k]))) {
+    Object.assign(f, { status: "unverified", status_detail: "settings changed; verify again", verified_at: null });
+  }
   const keys = Object.keys(f);
   if (keys.length) {
     await c.env.DB.prepare(`UPDATE accounts SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`).bind(...Object.values(f), id).run();

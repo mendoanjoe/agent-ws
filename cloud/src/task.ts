@@ -3,7 +3,7 @@ import { accountCtx, adapterFor, getAccount, listAccounts } from "./account.ts";
 import type { Principal } from "./auth.ts";
 import { sha256 } from "./crypto.ts";
 import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
-import { ProviderDown, secretRefError } from "./providers/adapter.ts";
+import { ProviderDown, ProviderNoAnswer, secretRefError } from "./providers/adapter.ts";
 import { LEASE_MS, cancel, fullReason, markRunning, renewLease, reserve, runnerLease, settle, sweepExpired } from "./resource.ts";
 import { normalizeRepo, repoAllowed, upsertWorkspace } from "./workspace.ts";
 
@@ -163,8 +163,10 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   if (adapterFor(a.provider_id).manifest.runner === "managed") {
     if (!(await markRunning(c, task_id))) fail(409, "CANCELLED", `task ${task_id} was cancelled before it started`);
     const work = runManaged(c, task_id, a, command);
-    // If the client drops, the Workers runtime keeps waitUntil work alive (within its
-    // post-response limits) so the exec still settles; otherwise the lease expiry does.
+    // If the client drops, waitUntil asks the runtime to keep the exec alive so it settles.
+    // The platform bounds that time; if the handler is cut off first, the task stays
+    // 'running' until its lease (LEASE_MS) expires and the sweep charges the estimate once.
+    // Nothing ever re-dispatches a managed command.
     c.waitUntil?.(work.catch(() => undefined));
     const down = await work;
     if (down) fail(502, "PROVIDER_UNREACHABLE", `${down} (task ${task_id} failed, reservation released)`);
@@ -192,10 +194,10 @@ async function runManaged(c: Ctx, task_id: string, a: Account, command: string[]
     // 2xx body), so it may have run and cost money: charge the reserved estimate.
     c.now = Date.now();
     const down = e instanceof ProviderDown;
-    const error = down ? e.message : "unreadable provider response; the command may have run, charged the estimate";
+    const error = down ? e.message : `${e instanceof ProviderNoAnswer ? e.message : "unreadable provider response"}; the command may have run, charged the estimate`;
     await settle(c, task_id, { state: "failed", exit_code: -1, output: "", cost: null, error, charge: !down });
     if (down) return e.message;
-    if (!(e instanceof SyntaxError)) throw e;
+    if (!(e instanceof SyntaxError || e instanceof ProviderNoAnswer)) throw e;
     return null;
   }
 }
@@ -259,9 +261,10 @@ export async function postResult(c: Ctx, p: Principal, id: string): Promise<Resp
 }
 
 /**
- * Cancel. Before the command started: uncharged. After: the estimate is charged, unless the
- * task's own runner device says the command never ran (`never_ran`, e.g. the Colab session
- * vanished): that is the same device trust as deciding when to call /start.
+ * Cancel. Before the command started: uncharged. After the server recorded the start: the
+ * estimate is charged, once. `never_ran` (the runner's "I never spawned it") is accepted only
+ * before start; after it the answer is 409 and the task stays as it is, to be cancelled
+ * (charged) or finished normally. The SQL decides, so a race with /start cannot slip through.
  */
 export async function cancelTask(c: Ctx, p: Principal, id: string): Promise<Response> {
   const t = await getTask(c, id);
@@ -271,6 +274,9 @@ export async function cancelTask(c: Ctx, p: Principal, id: string): Promise<Resp
   if (neverRan && (p.kind !== "device" || t.runner !== "local")) fail(400, "INVALID_INPUT", "never_ran is reported only by the device running a local-runner task");
   if (!(await cancel(c, id, neverRan))) {
     const now = await getTask(c, id);
+    if (neverRan && now.started_at != null && (now.state === "reserved" || now.state === "running")) {
+      fail(409, "CONFLICT", "the server recorded this task's start, so never_ran is refused; cancel without it (charges the estimate) or report the result");
+    }
     fail(409, "CONFLICT", now.runner === "managed" && now.state === "running" ? "a managed command is running at the provider; it settles when it returns or times out" : `task is already ${now.state}`);
   }
   return json(await getTask(c, id));

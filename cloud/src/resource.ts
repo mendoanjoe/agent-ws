@@ -1,8 +1,13 @@
 import type { ErrorCode } from "../../contracts/v1/api.ts";
 import { type Ctx, type D1Stmt, json, newId } from "./http.ts";
 
-/** A managed task's reservation not released by then is treated as abandoned. */
-export const LEASE_MS = 2 * 3600_000;
+/**
+ * A managed task's reservation not released by then is treated as abandoned: its handler
+ * died (e.g. the client went away and the runtime cut the request off) before it could
+ * settle. Well above the provider exec cap (300 s) plus the fetch abort (310 s), so a live
+ * handler always settles first; the sweep then charges the estimate once, never re-runs.
+ */
+export const LEASE_MS = 15 * 60_000;
 /** A local runner's lease; it renews it with heartbeats while its command runs. */
 export const RUNNER_LEASE_MS = 15 * 60_000;
 const DAY_MS = 24 * 3600_000;
@@ -87,8 +92,10 @@ export async function settle(
   }
   stmts.push(
     c.env.DB.prepare(
-      `UPDATE tasks SET state = ?3, exit_code = ?4, output_tail = ?5, cost_cents = ?6, error = ?7, finished_at = ?2 WHERE id = ?1 AND ${live}`,
-    ).bind(task_id, c.now, t.state, t.exit_code, t.output, t.cost, t.error),
+      // The task records what was charged: an unknown cost was charged the estimate.
+      `UPDATE tasks SET state = ?3, exit_code = ?4, output_tail = ?5, cost_cents = CASE WHEN ?8 = 1 THEN COALESCE(?6, estimated_cost_cents) ELSE ?6 END,
+              error = ?7, finished_at = ?2 WHERE id = ?1 AND ${live}`,
+    ).bind(task_id, c.now, t.state, t.exit_code, t.output, t.cost, t.error, t.charge ? 1 : 0),
     c.env.DB.prepare("UPDATE resources SET state = 'released', released_at = ?2 WHERE task_id = ?1 AND state != 'released'").bind(task_id, c.now),
   );
   const out = await c.env.DB.batch(stmts);
@@ -96,15 +103,18 @@ export async function settle(
 }
 
 // A managed command already sent to the provider keeps running (and costing) there,
-// so only a reserved or a local-runner task can be cancelled; the check is in the UPDATEs.
-const CANCELLABLE = "(state = 'reserved' OR (state = 'running' AND runner = 'local'))";
-// Charged on cancel: the command started (it may have cost money), unless its own runner
-// reports it never ran (?3 = 1), e.g. the Colab session vanished before the command.
-const CHARGED = "(started_at IS NOT NULL AND ?3 = 0)";
+// so only a reserved or a local-runner task can be cancelled. `never_ran` (?3 = 1) only
+// cancels a task whose start the server has NOT recorded: once started_at is set, the
+// command may have run, and only a charged cancel is possible. The checks live in the
+// UPDATEs, so the server's order decides a race with /start, not the client.
+const CANCELLABLE = "(state = 'reserved' OR (state = 'running' AND runner = 'local')) AND (?3 = 0 OR started_at IS NULL)";
+// Charged on cancel: the server recorded the start, so the command may have cost money.
+const CHARGED = "(started_at IS NOT NULL)";
 
 /**
  * Cancel, in one transaction: task cancelled, slot and estimate released. Before the
  * command started nothing is charged; after it, the estimate is charged once (free = 0).
+ * False when nothing was cancelled: the task already ended, or `neverRan` came after start.
  */
 export async function cancel(c: Ctx, task_id: string, neverRan = false): Promise<boolean> {
   const f = neverRan ? 1 : 0;
@@ -118,7 +128,7 @@ export async function cancel(c: Ctx, task_id: string, neverRan = false): Promise
       `UPDATE tasks SET state = 'cancelled', finished_at = ?2,
               cost_cents = CASE WHEN ${CHARGED} THEN estimated_cost_cents ELSE cost_cents END,
               error = CASE WHEN ${CHARGED} THEN 'cancelled after the command started: charged its estimate'
-                           WHEN started_at IS NOT NULL THEN 'cancelled: the runner reported the command never ran'
+                           WHEN ?3 = 1 THEN 'cancelled before start: the runner reported the command never ran'
                            ELSE error END
         WHERE id = ?1 AND ${CANCELLABLE}`,
     ).bind(task_id, c.now, f),
