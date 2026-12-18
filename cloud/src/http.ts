@@ -20,6 +20,8 @@ export interface Env {
   DB: D1;
   /** Workers secret; bootstrap is disabled while it is unset. */
   BOOTSTRAP_TOKEN?: string;
+  /** Local-runner lease in ms, renewed by heartbeats (default 15 min). Tests shorten it. */
+  RUNNER_LEASE_MS?: string;
   /** Provider credentials, named by accounts.secret_ref. */
   [secret: string]: unknown;
 }
@@ -30,6 +32,8 @@ export interface Ctx {
   now: number;
   /** Outbound HTTP for provider adapters; tests inject a mock. */
   fetch: typeof fetch;
+  /** Workers ExecutionContext.waitUntil when there is one: keeps settlement alive if the client drops. */
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
 export class ApiErr extends Error {

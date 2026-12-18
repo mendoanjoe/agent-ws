@@ -1,9 +1,13 @@
 import type { ErrorCode } from "../../contracts/v1/api.ts";
 import { type Ctx, type D1Stmt, json, newId } from "./http.ts";
 
-/** A reservation not released by then is treated as abandoned. */
+/** A managed task's reservation not released by then is treated as abandoned. */
 export const LEASE_MS = 2 * 3600_000;
+/** A local runner's lease; it renews it with heartbeats while its command runs. */
+export const RUNNER_LEASE_MS = 15 * 60_000;
 const DAY_MS = 24 * 3600_000;
+
+export const runnerLease = (c: Ctx) => Number(c.env.RUNNER_LEASE_MS) || RUNNER_LEASE_MS;
 
 /** Active = not released and lease not expired. `?4` is now in `reserve`. */
 const RESERVED_SUM = `(SELECT COALESCE(SUM(r.reserved_cents), 0) FROM resources r
@@ -18,7 +22,7 @@ const RESERVED_SUM = `(SELECT COALESCE(SUM(r.reserved_cents), 0) FROM resources 
  *   spent or the estimate is unknown).
  * Concurrent callers can never overbook either limit. Returns false when full.
  */
-export async function reserve(c: Ctx, account_id: string, task_id: string, estimate: number | null, insertTask: D1Stmt): Promise<boolean> {
+export async function reserve(c: Ctx, account_id: string, task_id: string, estimate: number | null, insertTask: D1Stmt, leaseMs = LEASE_MS): Promise<boolean> {
   const [r] = await c.env.DB.batch([
     c.env.DB.prepare(
       `INSERT INTO resources (id, account_id, task_id, state, lease_expires_at, created_at, reserved_cents)
@@ -28,7 +32,7 @@ export async function reserve(c: Ctx, account_id: string, task_id: string, estim
           AND (a.daily_job_limit IS NULL OR (SELECT count(*) FROM resources r WHERE r.account_id = a.id AND r.created_at > ?4 - ?6) < a.daily_job_limit)
           AND (a.cost_cap_cents IS NULL
                OR (a.spent_cents IS NOT NULL AND ?7 IS NOT NULL AND a.spent_cents + ${RESERVED_SUM} + ?7 <= a.cost_cap_cents))`,
-    ).bind(newId("res"), task_id, c.now + LEASE_MS, c.now, account_id, DAY_MS, estimate),
+    ).bind(newId("res"), task_id, c.now + leaseMs, c.now, account_id, DAY_MS, estimate),
     // The task row exists only if the slot was taken.
     insertTask,
   ]);
@@ -91,14 +95,33 @@ export async function settle(
   return out[stmts.length - 2].meta.changes === 1;
 }
 
-/** Cancel: task cancelled and slot plus estimate released, never charged. */
-export async function cancel(c: Ctx, task_id: string): Promise<boolean> {
-  const [t] = await c.env.DB.batch([
-    // A managed command already sent to the provider keeps running (and costing) there,
-    // so only a reserved or a local-runner task can be cancelled; the check is in the UPDATE.
+// A managed command already sent to the provider keeps running (and costing) there,
+// so only a reserved or a local-runner task can be cancelled; the check is in the UPDATEs.
+const CANCELLABLE = "(state = 'reserved' OR (state = 'running' AND runner = 'local'))";
+// Charged on cancel: the command started (it may have cost money), unless its own runner
+// reports it never ran (?3 = 1), e.g. the Colab session vanished before the command.
+const CHARGED = "(started_at IS NOT NULL AND ?3 = 0)";
+
+/**
+ * Cancel, in one transaction: task cancelled, slot and estimate released. Before the
+ * command started nothing is charged; after it, the estimate is charged once (free = 0).
+ */
+export async function cancel(c: Ctx, task_id: string, neverRan = false): Promise<boolean> {
+  const f = neverRan ? 1 : 0;
+  const [, t] = await c.env.DB.batch([
     c.env.DB.prepare(
-      "UPDATE tasks SET state = 'cancelled', finished_at = ? WHERE id = ? AND (state = 'reserved' OR (state = 'running' AND runner = 'local'))",
-    ).bind(c.now, task_id),
+      `UPDATE accounts SET spent_cents = spent_cents + (SELECT estimated_cost_cents FROM tasks WHERE id = ?1)
+        WHERE id = (SELECT account_id FROM tasks WHERE id = ?1)
+          AND EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND ${CANCELLABLE} AND ${CHARGED})`,
+    ).bind(task_id, null, f),
+    c.env.DB.prepare(
+      `UPDATE tasks SET state = 'cancelled', finished_at = ?2,
+              cost_cents = CASE WHEN ${CHARGED} THEN estimated_cost_cents ELSE cost_cents END,
+              error = CASE WHEN ${CHARGED} THEN 'cancelled after the command started: charged its estimate'
+                           WHEN started_at IS NOT NULL THEN 'cancelled: the runner reported the command never ran'
+                           ELSE error END
+        WHERE id = ?1 AND ${CANCELLABLE}`,
+    ).bind(task_id, c.now, f),
     c.env.DB.prepare(
       "UPDATE resources SET state = 'released', released_at = ?1 WHERE task_id = ?2 AND state != 'released' AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2 AND state = 'cancelled')",
     ).bind(c.now, task_id),
@@ -106,24 +129,59 @@ export async function cancel(c: Ctx, task_id: string): Promise<boolean> {
   return t.meta.changes === 1;
 }
 
-/** Fails tasks whose lease ran out and frees their slots, without charging. */
+const EXPIRED = "SELECT task_id FROM resources WHERE state != 'released' AND lease_expires_at <= ?1";
+const STARTED_EXPIRED = `FROM tasks t WHERE t.state IN ('reserved', 'running') AND t.started_at IS NOT NULL AND t.id IN (${EXPIRED})`;
+
+/**
+ * Fails tasks whose lease ran out and frees their slots. A task that never started is
+ * not charged; one that started (and stopped renewing its lease) is charged its
+ * estimate, since its command may have run. A null estimate makes spend unknown.
+ */
 export const sweepExpired = (c: Ctx) =>
   c.env.DB.batch([
     c.env.DB.prepare(
-      `UPDATE tasks SET state = 'failed', error = 'lease expired', finished_at = ?1
-        WHERE state IN ('reserved', 'running')
-          AND id IN (SELECT task_id FROM resources WHERE state != 'released' AND lease_expires_at <= ?1)`,
+      `UPDATE accounts SET spent_cents = spent_cents + (
+          SELECT CASE WHEN count(*) > count(t.estimated_cost_cents) THEN NULL ELSE COALESCE(SUM(t.estimated_cost_cents), 0) END
+          ${STARTED_EXPIRED} AND t.account_id = accounts.id)
+        WHERE id IN (SELECT t.account_id ${STARTED_EXPIRED})`,
+    ).bind(c.now),
+    c.env.DB.prepare(
+      `UPDATE tasks SET state = 'failed', finished_at = ?1,
+              cost_cents = CASE WHEN started_at IS NOT NULL THEN estimated_cost_cents ELSE cost_cents END,
+              error = CASE WHEN started_at IS NOT NULL THEN 'lease expired after the command started (no heartbeat): charged its estimate'
+                           ELSE 'lease expired before the command started' END
+        WHERE state IN ('reserved', 'running') AND id IN (${EXPIRED})`,
     ).bind(c.now),
     c.env.DB.prepare("UPDATE resources SET state = 'released', released_at = ?1 WHERE state != 'released' AND lease_expires_at <= ?1").bind(c.now),
   ]);
 
-/** False when the task left 'reserved' first (cancelled): then nothing may be started. */
+/**
+ * The command is being handed to its runner or provider now: reserved -> running and
+ * started_at set, only while the lease is live. False when the task left 'reserved'
+ * first (cancelled, expired, or already started): then nothing may be started.
+ */
 export async function markRunning(c: Ctx, task_id: string): Promise<boolean> {
-  const [, t] = await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE resources SET state = 'running' WHERE task_id = ? AND state = 'reserved'").bind(task_id),
-    c.env.DB.prepare("UPDATE tasks SET state = 'running' WHERE id = ? AND state = 'reserved'").bind(task_id),
+  const [t] = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE tasks SET state = 'running', started_at = ?2
+        WHERE id = ?1 AND state = 'reserved' AND started_at IS NULL
+          AND EXISTS (SELECT 1 FROM resources WHERE task_id = ?1 AND state = 'reserved' AND lease_expires_at > ?2)`,
+    ).bind(task_id, c.now),
+    c.env.DB.prepare("UPDATE resources SET state = 'running' WHERE task_id = ?1 AND state = 'reserved' AND EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND state = 'running')").bind(task_id),
   ]);
   return t.meta.changes === 1;
+}
+
+/** Extends a live lease of an active task to now + leaseMs. False when it already ended or expired. */
+export async function renewLease(c: Ctx, task_id: string, leaseMs: number): Promise<boolean> {
+  const r = await c.env.DB.prepare(
+    `UPDATE resources SET lease_expires_at = ?2 + ?3
+      WHERE task_id = ?1 AND state != 'released' AND lease_expires_at > ?2
+        AND EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND state IN ('reserved', 'running'))`,
+  )
+    .bind(task_id, c.now, leaseMs)
+    .run();
+  return r.meta.changes === 1;
 }
 
 export async function listResources(c: Ctx): Promise<Response> {

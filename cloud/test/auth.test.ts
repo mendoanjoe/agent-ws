@@ -88,7 +88,7 @@ test("mutations require a JSON body", async () => {
   const o = await ownerApp();
   const { handle } = await import("../src/index.ts");
   const res = await handle(
-    new Request("http://x/api/v1/accounts", { method: "POST", headers: { cookie: o.cookie, "content-type": "application/x-www-form-urlencoded" }, body: "provider_id=local&name=x" }),
+    new Request("http://x/api/v1/accounts", { method: "POST", headers: { cookie: o.cookie, origin: "http://x", "content-type": "application/x-www-form-urlencoded" }, body: "provider_id=local&name=x" }),
     o.env as never,
   );
   assert.equal(res.status, 415);

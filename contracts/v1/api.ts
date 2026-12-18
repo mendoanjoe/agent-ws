@@ -31,8 +31,10 @@ export interface ApiError {
   error: string;
 }
 
-/** Device key scopes. `read`: catalog, accounts, doctor. `run`: tasks, runner checks. */
-export type Scope = "read" | "run";
+/** Device key scopes. `read`: catalog, accounts, tasks. `run`: start and run tasks.
+ *  `doctor`: report on-device checks, only for accounts bound to this device
+ *  (`runner_device_id`). New keys get `read` and `run`; `doctor` is opt-in. */
+export type Scope = "read" | "run" | "doctor";
 
 /** Where a provider's commands execute. The Worker never spawns processes. */
 export type Runner = "managed" | "local";
@@ -69,8 +71,13 @@ export interface Account {
   enabled: boolean;
   status: AccountStatus;
   status_detail: string;
-  /** Name of the secret (e.g. `VERS_KEY_WORK`), never its value. */
+  /** Name of the Worker secret, never its value. Managed providers only, and only under the
+   *  provider's own prefix (`VERS_` for vers, `BOAT_`, `INSTABOX_`, `FREESTYLE_`), e.g.
+   *  `VERS_KEY_WORK`. Local-runner providers (local, ssh, colab) take none. */
   secret_ref: string | null;
+  /** Local-runner accounts: the one device whose `agent-ws doctor` (scope `doctor`) may
+   *  report this account's readiness. null = only the owner can. */
+  runner_device_id: string | null;
   config: Record<string, string>;
   max_concurrency: number;
   daily_job_limit: number | null;
@@ -93,6 +100,7 @@ export type AccountInput = Partial<
     | "priority"
     | "enabled"
     | "secret_ref"
+    | "runner_device_id"
     | "config"
     | "max_concurrency"
     | "daily_job_limit"
@@ -138,6 +146,10 @@ export interface TaskRequest {
    *  (fail closed: COST_UNKNOWN without it). Reserved until the task ends; if
    *  the provider reports no actual cost, this bound is what gets charged. */
   estimated_cost_cents?: number | null;
+  /** Client-generated id (8-80 of `A-Za-z0-9_-`), unique per device. Retrying with the same
+   *  id and the same request returns the task it made (200) instead of a new one: no second
+   *  reservation, no second provider exec, no second charge. Same id, other request: 409. */
+  client_request_id?: string | null;
 }
 
 export interface Task {
@@ -154,9 +166,13 @@ export interface Task {
   output_tail: string;
   error: string | null;
   estimated_cost_cents: number | null;
-  /** Actual cost reported by the provider or runner; null = unknown. */
+  /** What was charged: the provider's or runner's report, but for a billed task never less
+   *  than estimated_cost_cents (the server's floor); null = unknown. */
   cost_cents: number | null;
+  client_request_id: string | null;
   created_at: number;
+  /** When the command was handed to its runner/provider; null = never started. */
+  started_at: number | null;
   finished_at: number | null;
 }
 
@@ -169,12 +185,22 @@ export interface TaskCreated {
 }
 
 /**
- * Task routes (device key or owner session):
+ * Task routes (device key or owner session; cookie mutations need a same-origin `Origin`):
  * - `POST /tasks` (run) → 201 TaskCreated. Managed tasks have already run and settled.
- * - `GET /tasks/:id` (read) → Task. A local runner polls it and kills its command once `cancelled`.
+ *   A retry with the same `client_request_id` → 200 with the existing task; other payload → 409.
+ * - `GET /tasks?client_request_id=ID` (read) → Task[] (0 or 1): find what a timed-out request made.
+ * - `GET /tasks/:id` (read) → Task. A local runner polls it and stops its command once it ended.
+ * - `POST /tasks/:id/start` (run, the reserving device) → Task. Right before the runner spawns the
+ *   command, after its own checks: `reserved` → `running`, `started_at` set. One start wins; 409 after.
+ * - `POST /tasks/:id/heartbeat` (run, the reserving device) → Task. Renews the local runner's lease
+ *   (default 15 min) while the command runs; 409 once cancelled, finished or expired, 401 when the
+ *   key is revoked. The runner stops its command on any of these.
  * - `POST /tasks/:id/result` (run) → Task. Local runner only; settles once (409 CANCELLED/CONFLICT after).
- * - `POST /tasks/:id/cancel` (run) → Task. Releases the reservation without charging. Only a
- *   `reserved` task or a running local-runner task; a managed command already at the provider → 409.
+ *   Charges max(reported cost_cents, estimated_cost_cents) for a billed task.
+ * - `POST /tasks/:id/cancel` (run) → Task. Body optional: `{ never_ran?: boolean }`. Before `started_at`:
+ *   uncharged. After it: the estimate is charged once, unless the task's own device reports
+ *   `never_ran`. Only a `reserved` task or a running local-runner task; a managed command already
+ *   at the provider → 409. Lease expiry after the start charges the estimate too.
  */
 export interface TaskResult {
   exit_code: number;
@@ -182,7 +208,8 @@ export interface TaskResult {
   cost_cents?: number | null;
 }
 
-/** Posted by `agent-ws doctor` for local-runner accounts the Worker cannot check. */
+/** `POST /accounts/:id/runner-check`: posted by `agent-ws doctor` for local-runner accounts the
+ *  Worker cannot check. Needs the `doctor` scope and `runner_device_id` = this device (else 403). */
 export interface RunnerCheck {
   ok: boolean;
   detail: string;

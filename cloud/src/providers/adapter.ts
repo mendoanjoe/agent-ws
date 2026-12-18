@@ -37,6 +37,26 @@ export interface Adapter {
 
 export class ProviderDown extends Error {}
 
+/** Worker bindings and settings that are never a provider credential. */
+const NOT_SECRETS = new Set(["BOOTSTRAP_TOKEN", "DB", "ASSETS", "RUNNER_LEASE_MS"]);
+
+/** The prefix every secret_ref of a provider must carry: `VERS_` for vers, `BOAT_` for boat. */
+export const secretPrefix = (provider_id: string) => provider_id.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_";
+
+/**
+ * Why `ref` may not name this provider's credential, or null. Only managed providers take
+ * one, and only a Worker secret under their own prefix, so an account can never make the
+ * Worker read BOOTSTRAP_TOKEN, a binding, or another provider's key.
+ */
+export function secretRefError(m: ProviderManifest, ref: unknown): string | null {
+  if (!m.needs_secret) return `${m.id} runs on the device and takes no secret_ref`;
+  const prefix = secretPrefix(m.id);
+  if (typeof ref !== "string" || !/^[A-Z0-9_]{1,64}$/.test(ref) || NOT_SECRETS.has(ref) || !ref.startsWith(prefix) || ref.length === prefix.length) {
+    return `secret_ref must be a Worker secret NAME starting with ${prefix} (like ${prefix}KEY_WORK), not the key itself`;
+  }
+  return null;
+}
+
 /** Quote argv for a POSIX shell. */
 export const shellJoin = (argv: string[]): string =>
   argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ");
@@ -45,7 +65,7 @@ export const missingSecret = (a: AccountCtx): Verification => ({
   status: "needs_setup",
   detail: a.secret_ref
     ? `secret ${a.secret_ref} is not set on the Worker: sv set ${a.secret_ref} -e production, then sv push cf -e production`
-    : "set a secret reference (secret_ref) naming the Worker secret that holds the API key",
+    : "set a secret reference (secret_ref) naming the Worker secret that holds the API key (its name starts with the provider id, like VERS_KEY_WORK)",
   balance_cents: null,
 });
 

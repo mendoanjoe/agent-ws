@@ -76,7 +76,7 @@ test("accounts: priority order, enable/disable, limits, allowlist; raw secrets r
 test("changing credentials resets verification; delete keeps history", async () => {
   const o = await ownerApp();
   const d = await o.device("d");
-  const acc = await readyLocal(o, d.key);
+  const acc = await readyLocal(o);
   const r = await o.as("PATCH", `/accounts/${acc.id}`, { config: {} });
   assert.equal(r.body.status, "unverified");
   const free = await o.account({ provider_id: "local", name: "unused" });

@@ -3,7 +3,7 @@
 // on node:sqlite, a fake ssh and a fake colab CLI. Needs a built CLI (cargo build);
 // skipped otherwise.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,10 +36,19 @@ const pureJson = (r: Out) => {
   }
 };
 
-/** A dev server, an owner session, a git repo with an origin, and the CLI wired to them. */
-async function world() {
+/**
+ * A dev server, an owner session, a git repo with an origin, and the CLI wired to them.
+ * `env` adds Worker vars/secrets (fake ones); `fetcher` stands in for provider HTTP.
+ */
+async function world(o: { env?: Record<string, string>; fetcher?: typeof fetch } = {}) {
   process.env.BOOTSTRAP_TOKEN = "e2e-bootstrap";
-  const server = await serve(0, ":memory:");
+  const saved = Object.fromEntries(Object.keys(o.env ?? {}).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, o.env);
+  const server = await serve(0, ":memory:", o.fetcher);
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const tmp = mkdtempSync(join(tmpdir(), "aws-e2e-"));
   const repo = join(tmp, "demo");
@@ -64,7 +73,8 @@ async function world() {
   };
   let cookie = "";
   const api = async (method: string, path: string, body?: unknown, key?: string) => {
-    const headers: Record<string, string> = key ? { authorization: `Bearer ${key}` } : { cookie };
+    // The dashboard's requests: same-origin, so they carry this Origin (the CSRF check).
+    const headers: Record<string, string> = key ? { authorization: `Bearer ${key}` } : { cookie, origin: base };
     if (body !== undefined) headers["content-type"] = "application/json";
     const r = await fetch(`${base}/api/v1${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, body: await r.json(), setCookie: r.headers.get("set-cookie") };
@@ -72,11 +82,18 @@ async function world() {
   const boot = await api("POST", "/auth/bootstrap", { email: "owner@example.test", password: "e2e long password", bootstrap_token: "e2e-bootstrap" });
   assert.equal(boot.status, 200);
   cookie = boot.setCookie!.split(";")[0];
-  const device = async (name: string) => (await api("POST", "/devices", { name })).body as { key: string; device: { id: string } };
+  /** A device key that may also report `agent-ws doctor` checks (once bound). */
+  const device = async (name: string) => (await api("POST", "/devices", { name, scopes: ["read", "run", "doctor"] })).body as { key: string; device: { id: string } };
   const account = async (name: string) => (await api("GET", "/accounts")).body.find((a: any) => a.name === name);
+  /** Makes this device the runner device of every local-runner account (who may report doctor checks). */
+  const bind = async (deviceId: string) => {
+    for (const a of (await api("GET", "/accounts")).body.filter((a: any) => ["local", "ssh", "colab"].includes(a.provider_id))) {
+      assert.equal((await api("PATCH", `/accounts/${a.id}`, { runner_device_id: deviceId })).status, 200);
+    }
+  };
   /** The CLI as a live process (to signal it); `done` also gives the ms from `signal` to exit. */
-  const start = (args: string[]) => {
-    const p = spawn(BIN, args, { cwd: repo, env: { ...process.env, ...env } });
+  const start = (args: string[], extra: Record<string, string> = {}) => {
+    const p = spawn(BIN, args, { cwd: repo, env: { ...process.env, ...env, ...extra } });
     let stdout = "";
     let stderr = "";
     let signalledAt = 0;
@@ -95,7 +112,7 @@ async function world() {
     };
     return { done, signal };
   };
-  return { server, base, tmp, repo, home, remoteDir, env, outputs, cli, api, device, account, start };
+  return { server, base, tmp, repo, home, remoteDir, env, outputs, cli, api, device, account, bind, start };
 }
 
 test("dashboard -> device key -> CLI login/list/doctor/run -> result", { skip: SKIP }, async () => {
@@ -116,6 +133,7 @@ test("dashboard -> device key -> CLI login/list/doctor/run -> result", { skip: S
     const dev = await w.device("e2e-laptop");
     const key = dev.key;
     assert.ok(key.startsWith("aws_"));
+    await w.bind(dev.device.id);
 
     // CLI login reads the key from stdin (hidden prompt on a terminal).
     const login = await cli(["login", "--url", w.base, "--json"], key + "\n");
@@ -230,6 +248,7 @@ test("cost cap: two concurrent CLI runs that each fit but not together -> one LI
   try {
     const box = (await w.api("POST", "/accounts", { provider_id: "ssh", name: "capped", max_concurrency: 5, cost_cap_cents: 100, config: { host: "capped", workdir: w.remoteDir }, repo_allowlist: ["github.com/acme/*"] })).body;
     const dev = await w.device("racer");
+    await w.bind(dev.device.id);
     assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
     assert.equal((await w.cli(["doctor", "--json"])).code, 0);
     // No bound under a cap fails closed.
@@ -268,7 +287,8 @@ fi
 [ -n "$who" ] || { echo "Error: no credentials; run gcloud auth application-default login" >&2; exit 1; }
 backend="$FAKE_COLAB_BACKEND/$who"
 case "$1" in
-  sessions) if [ -f "$backend" ]; then cat "$backend"; else echo "[colab] No active sessions found on server."; fi; exit 0 ;;
+  sessions) [ -n "$FAKE_COLAB_DELAY" ] && sleep "$FAKE_COLAB_DELAY"
+    if [ -f "$backend" ]; then cat "$backend"; else echo "[colab] No active sessions found on server."; fi; exit 0 ;;
   usage) echo "Compute units for $who: balance 42.5, rate 1.96/h"; exit 0 ;;
   ssh)
     if [ "$2" = -s ] && [ "$4" = -- ] && [ $# = 5 ]; then
@@ -331,6 +351,7 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     // Capped, so "uncharged" is a number to compare, not unknown.
     const c = (await w.api("POST", "/accounts", { provider_id: "colab", name: "colab-c", config: { session: "gpu" }, cost_cap_cents: 1000, repo_allowlist: ["github.com/acme/*"] })).body;
     const dev = await w.device("colab-laptop");
+    await w.bind(dev.device.id);
     assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
 
     // Not signed in: doctor is honest and prints the isolated login command.
@@ -452,14 +473,16 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     doc = pureJson(await w.cli(["doctor", "--json"]));
     assert.match(doc.find((c: any) => c.check === "colab/colab-b").detail, /Compute units for bob/);
 
-    // Cancel from elsewhere stops the running command; nothing is charged.
+    // Cancel from elsewhere stops the running command. It had started, so its estimate is
+    // charged; colab-b has none (uncapped), so its spend stays unknown, never a made-up 0.
     const spentBefore = (await w.account("colab-b")).spent_cents;
+    assert.equal(spentBefore, null);
     const started = Date.now();
     const long = w.cli(["run", "--account", "colab-b", "--allow-paid", "--json", "--", "sleep", "30"]);
     let id = "";
     for (let i = 0; i < 100 && !id; i++) {
       await new Promise((ok) => setTimeout(ok, 100));
-      id = (await w.api("GET", "/tasks")).body.find((x: any) => x.state === "reserved" && x.account_id === b.id)?.id ?? "";
+      id = (await w.api("GET", "/tasks")).body.find((x: any) => x.state === "running" && x.account_id === b.id)?.id ?? "";
     }
     assert.ok(id, "the long task was reserved");
     await new Promise((ok) => setTimeout(ok, 300));
@@ -468,12 +491,30 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     assert.equal(lr.code, 130, lr.stderr);
     assert.equal(pureJson(lr).state, "cancelled");
     assert.ok(Date.now() - started < 15_000, "the command was killed, not waited for");
-    assert.equal((await w.account("colab-b")).spent_cents, spentBefore, "cancel charges nothing");
+    assert.equal((await w.account("colab-b")).spent_cents, null, "unknown stays unknown");
     assert.ok((await w.api("GET", "/resources")).body.every((x: any) => x.state === "released"));
     assert.ok(!existsSync(join(backend, "CREATED")), "no runtime was ever created");
 
-    // SIGTERM during a Colab run: the local process group is stopped and reaped, the
-    // reservation released uncharged, exit 130, stdout one JSON document.
+    // Interrupted after the reservation, before the command: SIGTERM while the session gate
+    // (`colab sessions`, slowed to 3 s) runs. Nothing starts, the task is cancelled
+    // uncharged, exit 130, and `colab ssh` never runs.
+    const spentGate = (await cAcc()).spent_cents;
+    const markGate = calls().length;
+    const gate = w.start(["run", "--account", "colab-c", "--allow-paid", "--estimated-cost-cents", "7", "--json", "--", "touch", join(w.tmp, "gate-should-not-run")], { FAKE_COLAB_DELAY: "3" });
+    await until(() => calls().slice(markGate).some((l) => l.includes(` sessions|`) && l.includes(`/colab/${c.id}/`)), "the session gate to run");
+    gate.signal("SIGTERM");
+    const g = await gate.done;
+    assert.equal(g.code, 130, g.stderr);
+    assert.ok(g.ms < 6000, `exited ${g.ms} ms after SIGTERM`);
+    const jg = pureJson(g);
+    assert.deepEqual([jg.state, jg.started_at, jg.interrupted], ["cancelled", null, "SIGTERM"]);
+    assert.match(jg.note, /stopped before the command started; reservation released, nothing charged/);
+    assert.deepEqual(calls().slice(markGate).map((l) => l.split("|")[0].split(" ")[4]), ["sessions"], "colab ssh never ran");
+    assert.ok(!existsSync(join(w.tmp, "gate-should-not-run")));
+    assert.deepEqual([(await cAcc()).spent_cents, (await cAcc()).reserved_cents], [spentGate, 0]);
+
+    // SIGTERM during a Colab run: the local process group is stopped and reaped, the task
+    // cancelled (it had started: its estimate is charged once), exit 130, stdout one JSON document.
     const pidC = join(w.tmp, "colab-sleep.pid");
     const spentC = (await cAcc()).spent_cents;
     const live = w.start(["run", "--account", "colab-c", "--allow-paid", "--estimated-cost-cents", "7", "--json", "--", "sh", "-c", `echo $$ > ${pidC}; exec sleep 30`]);
@@ -486,9 +527,9 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     assert.ok(lt.ms < 5000, `exited ${lt.ms} ms after SIGTERM`);
     const jt = pureJson(lt);
     assert.deepEqual([jt.state, jt.interrupted], ["cancelled", "SIGTERM"]);
-    assert.match(lt.stderr, /SIGTERM: task \S+: command stopped; reservation released, nothing charged/);
+    assert.match(lt.stderr, /SIGTERM: task \S+: command stopped after it started; task cancelled and its estimate charged \(7 cents\)/);
     await until(() => gone(sleeper), "the colab command to be killed");
-    assert.deepEqual([(await cAcc()).spent_cents, (await cAcc()).reserved_cents], [spentC, 0]);
+    assert.deepEqual([(await cAcc()).spent_cents, (await cAcc()).reserved_cents], [spentC + 7, 0]);
     assert.ok(!existsSync(join(backend, "CREATED")), "no runtime was ever created");
     assert.ok(!w.outputs.join("\n").includes(dev.key));
   } finally {
@@ -496,11 +537,12 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
   }
 });
 
-test("Ctrl-C during ssh runs: stop + reap, release uncharged, exit 130, races, offline API", { skip: SKIP }, async () => {
+test("Ctrl-C during ssh runs: stop + reap, charged its estimate once (it started), exit 130, races, offline API", { skip: SKIP }, async () => {
   const w = await world();
   try {
     await w.api("POST", "/accounts", { provider_id: "ssh", name: "box", max_concurrency: 3, cost_cap_cents: 1000, config: { host: "box", workdir: w.remoteDir }, repo_allowlist: ["github.com/acme/*"] });
     const dev = await w.device("ctrl-c");
+    await w.bind(dev.device.id);
     assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
     assert.equal((await w.cli(["doctor", "--json"])).code, 0);
     const box = () => w.account("box");
@@ -510,7 +552,7 @@ test("Ctrl-C during ssh runs: stop + reap, release uncharged, exit 130, races, o
       const pidfile = join(w.tmp, `sleep-${++n}.pid`);
       const run = w.start(["run", "--account", "box", "--estimated-cost-cents", "50", ...(json ? ["--json"] : []), "--", "sh", "-c", `echo $$ > ${pidfile}; exec sleep 30`]);
       await until(() => existsSync(pidfile) && readFileSync(pidfile, "utf8").trim(), "the ssh command to start");
-      const id = (await w.api("GET", "/tasks")).body.find((t: any) => t.state === "reserved").id as string;
+      const id = (await w.api("GET", "/tasks")).body.find((t: any) => t.state === "running").id as string;
       return { ...run, id, pid: Number(readFileSync(pidfile, "utf8")) };
     };
     const settled = async (spent: number) => {
@@ -519,7 +561,8 @@ test("Ctrl-C during ssh runs: stop + reap, release uncharged, exit 130, races, o
       assert.ok((await w.api("GET", "/resources")).body.every((x: any) => x.state === "released"), "no leaked reservation");
     };
 
-    // Ctrl-C with --json: child group stopped and reaped, cancelled uncharged, pure JSON, exit 130.
+    // Ctrl-C with --json: child group stopped and reaped, cancelled with its estimate charged
+    // once (the command had started), pure JSON, exit 130.
     const r1 = await longRun(true);
     assert.equal((await box()).reserved_cents, 50);
     r1.signal("SIGINT");
@@ -527,12 +570,13 @@ test("Ctrl-C during ssh runs: stop + reap, release uncharged, exit 130, races, o
     assert.equal(o1.code, 130, o1.stderr);
     assert.ok(o1.ms < 5000, `exited ${o1.ms} ms after Ctrl-C`);
     const j1 = pureJson(o1);
-    assert.deepEqual([j1.id, j1.state, j1.interrupted], [r1.id, "cancelled", "Ctrl-C"]);
-    assert.match(o1.stderr, /Ctrl-C: task \S+: command stopped; reservation released, nothing charged/);
+    assert.deepEqual([j1.id, j1.state, j1.interrupted, j1.cost_cents], [r1.id, "cancelled", "Ctrl-C", 50]);
+    assert.ok(j1.started_at, "it had started");
+    assert.match(o1.stderr, /Ctrl-C: task \S+: command stopped after it started; task cancelled and its estimate charged \(50 cents\)/);
     await until(() => gone(r1.pid), "the ssh command to be killed");
-    await settled(0);
+    await settled(50);
 
-    // Race: cancelled server-side, then Ctrl-C before the CLI noticed. Idempotent, no hang.
+    // Race: cancelled server-side (charged once), then Ctrl-C before the CLI noticed. Idempotent, no hang.
     const r2 = await longRun(false);
     assert.equal((await w.api("POST", `/tasks/${r2.id}/cancel`, {}, dev.key)).body.state, "cancelled");
     r2.signal("SIGINT");
@@ -542,20 +586,25 @@ test("Ctrl-C during ssh runs: stop + reap, release uncharged, exit 130, races, o
     assert.equal(o2.stdout, "", "human mode prints nothing on stdout");
     assert.match(o2.stderr, /already ended \(cancelled\)|was cancelled; command stopped/);
     await until(() => gone(r2.pid), "the ssh command to be killed");
-    await settled(0);
+    await settled(100);
 
-    // Race: the task already completed (result settled, charged once), then Ctrl-C.
+    // Race: the task already completed (result settled once: max(reported 30, bound 50)),
+    // then Ctrl-C. If the CLI's 2 s poll saw the finish first, it stops the command itself.
     const r3 = await longRun(true);
     const fin = await w.api("POST", `/tasks/${r3.id}/result`, { exit_code: 0, output_tail: "done", cost_cents: 30 }, dev.key);
-    assert.equal(fin.body.state, "succeeded");
+    assert.deepEqual([fin.body.state, fin.body.cost_cents], ["succeeded", 50]);
     r3.signal("SIGINT");
     const o3 = await r3.done;
-    assert.equal(o3.code, 130, o3.stderr);
-    const j3 = pureJson(o3);
-    assert.deepEqual([j3.state, j3.interrupted], ["succeeded", "Ctrl-C"]);
-    assert.match(j3.note, /already ended \(succeeded\), nothing more released or charged/);
+    if (o3.code === 130) {
+      const j3 = pureJson(o3);
+      assert.deepEqual([j3.state, j3.interrupted], ["succeeded", "Ctrl-C"]);
+      assert.match(j3.note, /already ended \(succeeded\), nothing more released or charged/);
+    } else {
+      assert.equal(o3.code, 1, o3.stderr);
+      assert.match(o3.stderr, /command stopped: the task is already succeeded/);
+    }
     await until(() => gone(r3.pid), "the ssh command to be killed");
-    await settled(30);
+    await settled(150);
 
     // Cloud API unreachable during Ctrl-C: still stopped and reaped, exit 130 promptly,
     // and the output says the reservation state is uncertain and how to reconcile.
@@ -570,10 +619,165 @@ test("Ctrl-C during ssh runs: stop + reap, release uncharged, exit 130, races, o
     assert.deepEqual([j4.id, j4.state, j4.interrupted], [r4.id, "unknown", "Ctrl-C"]);
     assert.match(o4.stderr, /could not be reached/);
     assert.match(o4.stderr, new RegExp(`agent-ws cancel ${r4.id}`));
-    assert.match(o4.stderr, /2 h lease expires it, uncharged/);
+    assert.match(o4.stderr, /lease \(15 min without heartbeats\) expires it and charges its estimate, since the command had started/);
     await until(() => gone(r4.pid), "the ssh command to be killed");
     assert.ok(!w.outputs.join("\n").includes(dev.key));
   } finally {
     if (w.server.listening) w.server.close();
+  }
+});
+
+test("request ids: idempotent retry, lookup/cancel by id, Ctrl-C in flight, no body or key in curl argv, https only", { skip: SKIP }, async () => {
+  // A fake managed provider whose exec takes up to 4 s (released early by the test).
+  let execs = 0;
+  let release = () => {};
+  const fetcher = (async (u: string | URL | Request) => {
+    if (String(u).endsWith("/exec-await")) {
+      execs++;
+      await new Promise<void>((ok) => {
+        release = ok;
+        setTimeout(ok, 4000);
+      });
+      return Response.json({ state: "running", statusCode: 0, stdout: "managed ran\n", stderr: "" });
+    }
+    return Response.json({ state: "running" });
+  }) as typeof fetch;
+  const w = await world({ env: { FREESTYLE_KEY: "e2e-fake-provider-value" }, fetcher });
+  // curl that logs its argv, then runs the real one (fd 3 and stdin pass through exec).
+  const bin = join(w.tmp, "bin");
+  const curlLog = join(w.tmp, "curl-argv.log");
+  mkdirSync(bin);
+  const realCurl = execFileSync("sh", ["-c", "command -v curl"], { encoding: "utf8" }).trim();
+  writeFileSync(join(bin, "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${curlLog}"\nexec "${realCurl}" "$@"\n`);
+  chmodSync(join(bin, "curl"), 0o755);
+  const viaFake = { PATH: `${bin}:${process.env.PATH}` };
+  const cli = (args: string[], input?: string, extra: Record<string, string> = {}) => w.cli(args, input, { ...viaFake, ...extra });
+  const argv = () => (existsSync(curlLog) ? readFileSync(curlLog, "utf8") : "");
+  try {
+    await w.api("POST", "/accounts", { provider_id: "local", name: "loc", repo_allowlist: ["github.com/acme/*"] });
+    const fs = (await w.api("POST", "/accounts", { provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/*"] })).body;
+    assert.equal((await w.api("POST", `/accounts/${fs.id}/verify`, {})).body.status, "ready");
+    const dev = await w.device("ids");
+    await w.bind(dev.device.id);
+    const li = await cli(["login", "--url", w.base], dev.key + "\n");
+    assert.equal(li.code, 0, li.stderr);
+    const doc = await cli(["doctor", "--json"]);
+    assert.equal(doc.code, 0, doc.stdout + doc.stderr);
+
+    // Retrying a run with its request id never runs the command twice.
+    const counter = join(w.tmp, "ran.count");
+    const RID = "req_e2e_retry_0001";
+    const once = ["run", "--provider", "local", "--workspace", "idem", "--request-id", RID, "--json", "--", "sh", "-c", `echo BODY-MARKER-run >> ${counter}`];
+    const first = await cli(once);
+    assert.equal(first.code, 0, first.stderr);
+    const t1 = pureJson(first);
+    assert.deepEqual([t1.state, t1.client_request_id], ["succeeded", RID]);
+    const again = await cli(once);
+    assert.equal(again.code, 0, again.stderr);
+    assert.equal(pureJson(again).id, t1.id);
+    assert.match(again.stderr, new RegExp(`request ${RID} already made task ${t1.id} \\(succeeded\\); not running it again`));
+    assert.equal(readFileSync(counter, "utf8").trim().split("\n").length, 1, "ran once");
+    const reused = await cli(["run", "--provider", "local", "--request-id", RID, "--json", "--", "echo", "other"]);
+    assert.equal(JSON.parse(reused.stderr).code, "CONFLICT");
+    assert.match(reused.stderr, /already used for a different request/);
+    const none = await cli(["cancel", "--request-id", "req_never_sent_01", "--json"]);
+    assert.equal(JSON.parse(none.stderr).code, "NOT_FOUND");
+    assert.match(none.stderr, /nothing to cancel/);
+    assert.equal(JSON.parse((await cli(["cancel", "--request-id", "bad id!", "--json"])).stderr).code, "INVALID_INPUT");
+
+    // Ctrl-C while POST /tasks is in flight (the managed exec is still running server-side):
+    // exit 130 at once with the request id; the task settles once on the server and a retry
+    // with the same id (and no --workspace: the default derives from the id) returns it
+    // without running the provider again.
+    const RID2 = "req_e2e_inflight_02";
+    const live = w.start(["run", "--account", "fs", "--allow-paid", "--request-id", RID2, "--json", "--", "echo", "BODY-MARKER-managed"], viaFake);
+    await until(() => execs === 1, "the managed exec to start");
+    live.signal("SIGINT");
+    const lo = await live.done;
+    assert.equal(lo.code, 130, lo.stderr);
+    assert.ok(lo.ms < 2000, `exited ${lo.ms} ms after Ctrl-C`);
+    const jl = pureJson(lo);
+    assert.deepEqual([jl.client_request_id, jl.state, jl.interrupted], [RID2, "unknown", "Ctrl-C"]);
+    assert.match(lo.stderr, new RegExp(`agent-ws cancel --request-id ${RID2}`));
+    release();
+    const settledTask = await until(async () => {
+      const [t] = (await w.api("GET", `/tasks?client_request_id=${RID2}`)).body;
+      return t?.state === "succeeded" && t;
+    }, "the in-flight managed task to settle");
+    const retry = await cli(["run", "--account", "fs", "--allow-paid", "--request-id", RID2, "--json", "--", "echo", "BODY-MARKER-managed"]);
+    assert.equal(retry.code, 0, retry.stderr);
+    assert.deepEqual([pureJson(retry).id, pureJson(retry).output_tail], [settledTask.id, "managed ran\n"]);
+    assert.equal(execs, 1, "the provider ran it once");
+
+    // Neither the request body nor the key was ever in curl's argv (ps shows argv).
+    const log = argv();
+    assert.ok(log.includes("--data-binary @-") && log.includes("-H @/dev/fd/3"), log);
+    assert.ok(!log.includes("BODY-MARKER"), "a request body leaked into argv");
+    assert.ok(!log.includes(dev.key) && !log.includes("Bearer"), "the key leaked into argv");
+
+    // http:// to anything but exact loopback is refused before curl runs.
+    const before = argv().length;
+    for (const url of ["http://localhost.evil.com", "http://example.com", "http://localhost@evil.com"]) {
+      const r = await cli(["run", "--json", "--", "true"], undefined, { AGENT_WS_API_URL: url, AGENT_WS_API_KEY: dev.key });
+      assert.equal(JSON.parse(r.stderr).code, "INVALID_INPUT", url);
+      assert.equal(JSON.parse((await cli(["login", "--url", url, "--json"], "never-sent\n")).stderr).code, "INVALID_INPUT", url);
+    }
+    assert.equal(argv().length, before, "curl never ran for an http:// non-loopback URL");
+    assert.ok(!w.outputs.join("\n").includes(dev.key));
+  } finally {
+    release();
+    w.server.close();
+  }
+});
+
+test("heartbeats keep a long run alive past its lease; key revocation and server-side expiry stop it", { skip: SKIP }, async () => {
+  const w = await world({ env: { RUNNER_LEASE_MS: "1500" } });
+  try {
+    await w.api("POST", "/accounts", { provider_id: "ssh", name: "box", max_concurrency: 3, cost_cap_cents: 1000, config: { host: "box", workdir: w.remoteDir }, repo_allowlist: ["github.com/acme/*"] });
+    const dev = await w.device("hb");
+    await w.bind(dev.device.id);
+    assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
+    assert.equal((await w.cli(["doctor", "--json"])).code, 0);
+    const spent = async () => (await w.account("box")).spent_cents;
+
+    // Heartbeats every 300 ms carry a 4 s command past its 1.5 s lease.
+    const ok = await w.cli(["run", "--account", "box", "--estimated-cost-cents", "20", "--json", "--", "sh", "-c", "sleep 4; echo survived"], undefined, { AGENT_WS_HEARTBEAT_MS: "300" });
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.deepEqual([pureJson(ok).state, pureJson(ok).output_tail.trim()], ["succeeded", "survived"]);
+    assert.equal(await spent(), 20);
+
+    let n = 0;
+    const longRun = async (heartbeatMs: string) => {
+      const pidfile = join(w.tmp, `hb-${++n}.pid`);
+      const run = w.start(["run", "--account", "box", "--estimated-cost-cents", "20", "--json", "--", "sh", "-c", `echo $$ > ${pidfile}; exec sleep 30`], { AGENT_WS_HEARTBEAT_MS: heartbeatMs });
+      await until(() => existsSync(pidfile) && readFileSync(pidfile, "utf8").trim(), "the ssh command to start");
+      return { ...run, pid: Number(readFileSync(pidfile, "utf8")) };
+    };
+
+    // Server-side expiry: heartbeats too rare for the lease. The CLI's poll sees the task
+    // failed (lease expired, charged its estimate) and stops the command.
+    const ex = await longRun("600000");
+    const oe = await ex.done;
+    assert.equal(oe.code, 1, oe.stderr);
+    const ee = JSON.parse(oe.stderr.trim().split("\n").at(-1)!);
+    assert.equal(ee.code, "CONFLICT");
+    assert.match(ee.error, /command stopped: the task is already failed \(lease expired after the command started/);
+    await until(() => gone(ex.pid), "the expired command to be killed");
+    assert.equal(await spent(), 40, "a started run that expired is charged its estimate once");
+
+    // Device key revoked mid-run: the next heartbeat/poll gets 401 and the command is killed.
+    const rv = await longRun("300");
+    const at = Date.now();
+    await w.api("POST", `/devices/${dev.device.id}/revoke`, {});
+    const or = await rv.done;
+    assert.equal(or.code, 1, or.stderr);
+    const er = JSON.parse(or.stderr.trim().split("\n").at(-1)!);
+    assert.equal(er.code, "UNAUTHORIZED");
+    assert.match(er.error, /command stopped: the device key was rejected/);
+    assert.ok(Date.now() - at < 5000, "stopped within a poll or two");
+    await until(() => gone(rv.pid), "the command of a revoked device to be killed");
+    assert.ok(!w.outputs.join("\n").includes(dev.key));
+  } finally {
+    w.server.close();
   }
 });

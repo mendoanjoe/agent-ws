@@ -7,7 +7,7 @@ const active = (o: { DB: any }) => (o.DB.db.prepare("SELECT count(*) AS n FROM r
 test("local task: reserve -> runner posts result -> released", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await readyLocal(o, d.key);
+  await readyLocal(o);
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ repo: "git@github.com:Acme/Web.git" }) });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   assert.equal(r.body.task.runner, "local");
@@ -27,12 +27,12 @@ test("local task: reserve -> runner posts result -> released", async () => {
 test("unauthorized repo is rejected before anything is reserved", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await readyLocal(o, d.key);
+  await readyLocal(o);
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ repo: "github.com/evil/secrets" }) });
   assert.equal(r.status, 403);
   assert.equal(r.body.code, "REPO_NOT_ALLOWED");
   const empty = await o.account({ provider_id: "local", name: "no-list" });
-  await o.call("POST", `/accounts/${empty.id}/runner-check`, { key: d.key, body: { ok: true, detail: "ok" } });
+  await o.as("POST", `/accounts/${empty.id}/runner-check`, { ok: true, detail: "ok" });
   const r2 = await o.call("POST", "/tasks", { key: d.key, body: runReq({ account: "no-list" }) });
   assert.equal(r2.body.code, "REPO_NOT_ALLOWED", "empty allowlist allows nothing");
   assert.equal(active(o), 0);
@@ -41,7 +41,7 @@ test("unauthorized repo is rejected before anything is reserved", async () => {
 test("invalid input never leaks a reservation", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await readyLocal(o, d.key, { max_concurrency: 1 });
+  await readyLocal(o, { max_concurrency: 1 });
   for (const bad of [{ workspace: "../escape" }, { workspace: "" }, { command: [] }, { repo: "not a repo" }]) {
     assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq(bad) })).status, 400, JSON.stringify(bad));
   }
@@ -52,7 +52,7 @@ test("invalid input never leaks a reservation", async () => {
 test("concurrent reservations never exceed max_concurrency", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await readyLocal(o, d.key, { max_concurrency: 2 });
+  await readyLocal(o, { max_concurrency: 2 });
   const rs = await Promise.all(Array.from({ length: 8 }, (_, i) => o.call("POST", "/tasks", { key: d.key, body: runReq({ workspace: `w${i}` }) })));
   assert.equal(rs.filter((r) => r.status === 201).length, 2);
   const busy = rs.find((r) => r.status !== 201)!;
@@ -64,8 +64,8 @@ test("concurrent reservations never exceed max_concurrency", async () => {
 test("overflow goes to the next account by priority, never to a paid one", async () => {
   const o = await ownerApp({ FREESTYLE_KEY: "fs-test-secret-value" }, async () => Response.json({ state: "running", statusCode: 0, stdout: "paid ran\n" }));
   const d = await o.device("laptop");
-  const first = await readyLocal(o, d.key, { priority: 1, max_concurrency: 1 });
-  const second = await readyLocal(o, d.key, { priority: 2, max_concurrency: 1 });
+  const first = await readyLocal(o, { priority: 1, max_concurrency: 1 });
+  const second = await readyLocal(o, { priority: 2, max_concurrency: 1 });
   const paid = await o.account({ provider_id: "freestyle", name: "fs", priority: 0, secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/*"] });
   assert.equal((await o.as("POST", `/accounts/${paid.id}/verify`, {})).body.status, "ready");
 
@@ -89,7 +89,7 @@ test("overflow goes to the next account by priority, never to a paid one", async
 test("daily job limit and cost cap", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  const acc = await readyLocal(o, d.key, { daily_job_limit: 2, max_concurrency: 5 });
+  const acc = await readyLocal(o, { daily_job_limit: 2, max_concurrency: 5 });
   for (const w of ["a", "b"]) {
     const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ workspace: w }) });
     await o.call("POST", `/tasks/${r.body.task.id}/result`, { key: d.key, body: { exit_code: 0, output_tail: "" } });
@@ -99,7 +99,7 @@ test("daily job limit and cost cap", async () => {
   assert.match(third.body.error, /daily job limit 2/);
 
   // SSH cost is unknown: under a cap, a task without a cost bound is refused (fail closed).
-  const ssh = await readyLocal(o, d.key, { cost_cap_cents: 100, config: { host: "h", workdir: "/w" } }, "ssh");
+  const ssh = await readyLocal(o, { cost_cap_cents: 100, config: { host: "h", workdir: "/w" } }, "ssh");
   assert.equal(ssh.spent_cents, 0);
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ provider: "ssh" }) });
   assert.equal(r.body.code, "COST_UNKNOWN");
@@ -115,7 +115,7 @@ test("daily job limit and cost cap", async () => {
 test("cancel releases the slot and rejects the late result", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await readyLocal(o, d.key, { max_concurrency: 1 });
+  await readyLocal(o, { max_concurrency: 1 });
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq() });
   assert.equal(active(o), 1);
   const c = await o.as("POST", `/tasks/${r.body.task.id}/cancel`, {});
@@ -129,11 +129,11 @@ test("cancel releases the slot and rejects the late result", async () => {
 });
 
 test("provider connection failure fails the task and frees the slot", async () => {
-  const o = await ownerApp({ FS_KEY: "fs-secret" }, async () => {
+  const o = await ownerApp({ FREESTYLE_KEY: "fs-secret" }, async () => {
     throw new TypeError("fetch failed");
   });
   const d = await o.device("laptop");
-  const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FS_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/web"] });
+  const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/web"] });
   o.DB.db.prepare("UPDATE accounts SET status = 'ready' WHERE id = ?").run(acc.id);
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true }) });
   assert.equal(r.status, 502);
@@ -147,7 +147,7 @@ test("provider connection failure fails the task and frees the slot", async () =
 test("expired leases do not block new reservations", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
-  await readyLocal(o, d.key, { max_concurrency: 1 });
+  await readyLocal(o, { max_concurrency: 1 });
   const old = await o.call("POST", "/tasks", { key: d.key, body: runReq() });
   o.DB.db.prepare("UPDATE resources SET lease_expires_at = 0").run();
   assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq({ workspace: "t2" }) })).status, 201);

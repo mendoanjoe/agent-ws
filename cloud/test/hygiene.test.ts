@@ -14,13 +14,13 @@ test("no raw secret in D1, later responses, or logs", async () => {
   for (const k of ["log", "error", "warn"] as const) console[k] = (...a: unknown[]) => logs.push(a.map(String).join(" "));
   try {
     const bodies: string[] = [];
-    const o = await ownerApp({ FS_KEY: PROVIDER_SECRET }, async () => Response.json({ state: "running", statusCode: 0, stdout: "ok" }));
+    const o = await ownerApp({ FREESTYLE_KEY: PROVIDER_SECRET }, async () => Response.json({ state: "running", statusCode: 0, stdout: "ok" }));
     const track = async (p: Promise<{ body: unknown }>) => (bodies.push(JSON.stringify((await p).body)), (await p).body as any);
 
     const d1 = await o.device("one");
     const d2 = await o.device("two");
-    await readyLocal(o, d1.key);
-    const fs = await track(o.as("POST", "/accounts", { provider_id: "freestyle", name: "fs", secret_ref: "FS_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/*"] }));
+    await readyLocal(o);
+    const fs = await track(o.as("POST", "/accounts", { provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/*"] }));
     await track(o.as("POST", `/accounts/${fs.id}/verify`, {}));
     const t = await track(o.call("POST", "/tasks", { key: d1.key, body: runReq() }));
     await track(o.call("POST", `/tasks/${t.task.id}/result`, { key: d1.key, body: { exit_code: 0, output_tail: "" } }));
@@ -39,7 +39,7 @@ test("no raw secret in D1, later responses, or logs", async () => {
       assert.ok(!bodies.join("\n").includes(s), `a response leaks ${s.slice(0, 6)}…`);
       assert.ok(!logs.join("\n").includes(s), `logs leak ${s.slice(0, 6)}…`);
     }
-    assert.ok(dump.includes("FS_KEY"), "only the secret's name is stored");
+    assert.ok(dump.includes("FREESTYLE_KEY"), "only the secret's name is stored");
   } finally {
     Object.assign(console, orig);
   }

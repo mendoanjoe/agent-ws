@@ -7,7 +7,9 @@ const SESSION_MS = 7 * 24 * 3600_000;
 export const MAX_FAILURES = 5;
 export const MAX_FAILURES_PER_EMAIL = 50;
 const WINDOW_MS = 15 * 60_000;
-const SCOPES: Scope[] = ["read", "run"];
+const SCOPES: Scope[] = ["read", "run", "doctor"];
+/** `doctor` (report on-device checks) is never implied: the owner opts a device in. */
+const DEFAULT_SCOPES: Scope[] = ["read", "run"];
 
 export type Principal = { kind: "owner"; user_id: string } | { kind: "device"; user_id: string; device: Device };
 
@@ -129,7 +131,7 @@ export async function listDevices(c: Ctx, p: Principal): Promise<Response> {
 export async function createDevice(c: Ctx, p: Principal): Promise<Response> {
   const b = await body(c.req);
   const name = str(b.name, "name", 80);
-  const scopes = (b.scopes ?? SCOPES) as Scope[];
+  const scopes = (b.scopes ?? DEFAULT_SCOPES) as Scope[];
   if (!Array.isArray(scopes) || !scopes.length || scopes.some((s) => !SCOPES.includes(s))) fail(400, "INVALID_INPUT", `scopes must be a subset of ${SCOPES.join(", ")}`);
   const key = "aws_" + randomToken(32);
   const id = newId("dev");

@@ -174,8 +174,8 @@ test("managed verify without a secret explains the sv setup", async () => {
 
 test("local-runner accounts are verified on the device, not by the Worker", async () => {
   const o = await ownerApp();
-  const d = await o.device("laptop");
-  const acc = await o.account({ provider_id: "ssh", name: "box", config: { host: "box", workdir: "/srv" } });
+  const d = await o.device("laptop", ["read", "run", "doctor"]);
+  const acc = await o.account({ provider_id: "ssh", name: "box", runner_device_id: d.id, config: { host: "box", workdir: "/srv" } });
   assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "unverified");
   const bad = await o.call("POST", `/accounts/${acc.id}/runner-check`, { key: d.key, body: { ok: false, detail: "ssh: Permission denied (publickey)" } });
   assert.equal(bad.body.status, "needs_setup");

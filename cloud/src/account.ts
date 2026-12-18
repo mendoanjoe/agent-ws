@@ -1,12 +1,12 @@
 import type { Account, AccountStatus } from "../../contracts/v1/api.ts";
+import type { Principal } from "./auth.ts";
 import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
 import { ADAPTERS } from "./providers/index.ts";
-import type { AccountCtx, Adapter, Verification } from "./providers/adapter.ts";
+import { type AccountCtx, type Adapter, type Verification, secretRefError } from "./providers/adapter.ts";
 import { validPattern } from "./workspace.ts";
 
-// A secret_ref is the NAME of a Worker secret, like VERS_KEY_WORK. Anything
-// else (lowercase, long random strings) is refused so raw keys never land in D1.
-const SECRET_REF = /^[A-Z][A-Z0-9_]{2,63}$/;
+// A secret_ref is the NAME of a Worker secret under the provider's own prefix, like
+// VERS_KEY_WORK (see secretRefError), so raw keys never land in D1.
 const SECRETISH = /(pass|secret|token|key|cred|auth)/i;
 
 export function toAccount(r: Record<string, unknown>): Account {
@@ -19,6 +19,7 @@ export function toAccount(r: Record<string, unknown>): Account {
     status: r.status as AccountStatus,
     status_detail: r.status_detail as string,
     secret_ref: (r.secret_ref as string) ?? null,
+    runner_device_id: (r.runner_device_id as string) ?? null,
     config: JSON.parse(r.config as string),
     max_concurrency: r.max_concurrency as number,
     daily_job_limit: (r.daily_job_limit as number) ?? null,
@@ -36,8 +37,11 @@ export const adapterFor = (provider_id: string): Adapter =>
   ADAPTERS[provider_id] ?? fail(404, "NOT_FOUND", `unknown provider ${provider_id}`);
 
 export function accountCtx(c: Ctx, a: Account): AccountCtx {
-  const v = a.secret_ref ? c.env[a.secret_ref] : null;
-  return { id: a.id, name: a.name, config: a.config, secret_ref: a.secret_ref, secret: typeof v === "string" && v ? v : null, fetch: c.fetch };
+  // Checked again here, before env is read: rows written before the per-provider rule
+  // (or edited in D1 by hand) never make the Worker read another binding.
+  const ref = a.secret_ref && !secretRefError(adapterFor(a.provider_id).manifest, a.secret_ref) ? a.secret_ref : null;
+  const v = ref ? c.env[ref] : null;
+  return { id: a.id, name: a.name, config: a.config, secret_ref: ref, secret: typeof v === "string" && v ? v : null, fetch: c.fetch };
 }
 
 // Cost bounds held by in-flight tasks; counts against the cap like spend.
@@ -72,10 +76,13 @@ function fields(b: Record<string, unknown>, adapter: Adapter): Record<string, un
   if ("priority" in b) f.priority = int(b.priority, "priority", 0, 10_000);
   if ("enabled" in b) f.enabled = b.enabled ? 1 : 0;
   if ("secret_ref" in b) {
-    if (b.secret_ref != null && (typeof b.secret_ref !== "string" || !SECRET_REF.test(b.secret_ref))) {
-      fail(400, "INVALID_INPUT", "secret_ref must be a secret NAME like VERS_KEY_WORK, not the key itself");
-    }
+    const why = b.secret_ref == null ? null : secretRefError(adapter.manifest, b.secret_ref);
+    if (why) fail(400, "INVALID_INPUT", why);
     f.secret_ref = b.secret_ref ?? null;
+  }
+  if ("runner_device_id" in b) {
+    if (adapter.manifest.runner !== "local" && b.runner_device_id != null) fail(400, "INVALID_INPUT", `${adapter.manifest.id} is checked by the Worker; it takes no runner device`);
+    f.runner_device_id = b.runner_device_id == null ? null : str(b.runner_device_id, "runner_device_id", 80);
   }
   if ("config" in b) f.config = JSON.stringify(checkConfig(adapter, b.config));
   if ("max_concurrency" in b) f.max_concurrency = int(b.max_concurrency, "max_concurrency", 1, 100);
@@ -91,10 +98,17 @@ function fields(b: Record<string, unknown>, adapter: Adapter): Record<string, un
   return f;
 }
 
+async function checkRunnerDevice(c: Ctx, f: Record<string, unknown>): Promise<void> {
+  if (f.runner_device_id == null) return;
+  const d = await c.env.DB.prepare("SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL").bind(f.runner_device_id).first();
+  if (!d) fail(400, "INVALID_INPUT", "runner_device_id must name an active device");
+}
+
 export async function createAccount(c: Ctx): Promise<Response> {
   const b = await body(c.req);
   const adapter = adapterFor(str(b.provider_id, "provider_id", 40));
   const f = fields(b, adapter);
+  await checkRunnerDevice(c, f);
   if (!f.name) fail(400, "INVALID_INPUT", "name is required");
   const id = newId("acc");
   // Spend is what agent-ws charged since tracking began: a known 0 for free
@@ -114,8 +128,9 @@ export async function createAccount(c: Ctx): Promise<Response> {
 export async function updateAccount(c: Ctx, id: string): Promise<Response> {
   const a = await getAccount(c, id);
   const f = fields(await body(c.req), adapterFor(a.provider_id));
-  // Changing how we reach the provider invalidates the last verification.
-  if ("secret_ref" in f || "config" in f) Object.assign(f, { status: "unverified", status_detail: "settings changed; verify again", verified_at: null });
+  await checkRunnerDevice(c, f);
+  // Changing how we reach the provider, or who checks it, invalidates the last verification.
+  if ("secret_ref" in f || "config" in f || "runner_device_id" in f) Object.assign(f, { status: "unverified", status_detail: "settings changed; verify again", verified_at: null });
   const keys = Object.keys(f);
   if (keys.length) {
     await c.env.DB.prepare(`UPDATE accounts SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`).bind(...Object.values(f), id).run();
@@ -148,10 +163,17 @@ export async function verifyAccount(c: Ctx, id: string): Promise<Response> {
   return json(await saveVerification(c, id, v));
 }
 
-/** `agent-ws doctor` reports the result of its on-device check for a local-runner account. */
-export async function runnerCheck(c: Ctx, id: string): Promise<Response> {
+/**
+ * `agent-ws doctor` reports the result of its on-device check for a local-runner account.
+ * Only the account's bound runner device (with the `doctor` scope, enforced by the route)
+ * or the owner may change its readiness.
+ */
+export async function runnerCheck(c: Ctx, id: string, p: Principal): Promise<Response> {
   const a = await getAccount(c, id);
   if (adapterFor(a.provider_id).manifest.runner !== "local") fail(400, "INVALID_INPUT", "only local-runner accounts are checked on the device");
+  if (p.kind === "device" && a.runner_device_id !== p.device.id) {
+    fail(403, "FORBIDDEN", a.runner_device_id ? "another device is this account's runner device" : "no runner device is bound to this account: pick one when editing it in the dashboard");
+  }
   const b = await body(c.req);
   const detail = str(b.detail, "detail", 500);
   return json(await saveVerification(c, id, { status: b.ok === true ? "ready" : "needs_setup", detail, balance_cents: null }));

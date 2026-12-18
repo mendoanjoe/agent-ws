@@ -4,21 +4,25 @@ import { handle } from "../src/index.ts";
 export const BOOT = "test-bootstrap-token";
 export const OWNER = { email: "owner@example.test", password: "correct horse battery" };
 
-type Opts = { body?: unknown; cookie?: string; key?: string; ip?: string };
+/** `origin`: the browser's Origin header; same-origin by default for non-key calls, null = none. */
+type Opts = { body?: unknown; cookie?: string; key?: string; ip?: string; origin?: string | null; headers?: Record<string, string> };
 export type Res = { status: number; body: any; headers: Headers };
+export const ORIGIN = "http://x";
 
 /** A fresh Worker + in-memory D1. `env` adds Worker secrets; `fetcher` mocks provider HTTP. */
 export function app(env: Record<string, unknown> = {}, fetcher: typeof fetch = () => Promise.reject(new Error("no network in tests"))) {
   const DB = openD1();
   const fullEnv = { DB, BOOTSTRAP_TOKEN: BOOT, ...env };
   const call = async (method: string, path: string, o: Opts = {}): Promise<Res> => {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...o.headers };
     if (o.body !== undefined) headers["content-type"] = "application/json";
     if (o.cookie) headers.cookie = o.cookie;
     if (o.key) headers.authorization = `Bearer ${o.key}`;
     if (o.ip) headers["cf-connecting-ip"] = o.ip;
+    const origin = o.origin === undefined ? (o.key ? null : ORIGIN) : o.origin;
+    if (origin) headers.origin = origin;
     const res = await handle(
-      new Request(`http://x/api/v1${path}`, { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body) }),
+      new Request(`${ORIGIN}/api/v1${path}`, { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body) }),
       fullEnv as never,
       fetcher,
     );
@@ -48,10 +52,10 @@ export async function ownerApp(env: Record<string, unknown> = {}, fetcher?: type
   return { ...a, cookie, as, device, account };
 }
 
-/** A local-runner account the device has checked, allowing github.com/acme/*. */
-export async function readyLocal(o: Awaited<ReturnType<typeof ownerApp>>, key: string, extra: Record<string, unknown> = {}, provider = "local") {
+/** A ready local-runner account (its check reported by the owner), allowing github.com/acme/*. */
+export async function readyLocal(o: Awaited<ReturnType<typeof ownerApp>>, extra: Record<string, unknown> = {}, provider = "local") {
   const acc = await o.account({ provider_id: provider, name: `${provider}-${Math.random().toString(36).slice(2, 6)}`, repo_allowlist: ["github.com/acme/*"], ...extra });
-  const r = await o.call("POST", `/accounts/${acc.id}/runner-check`, { key, body: { ok: true, detail: "checked in test" } });
+  const r = await o.as("POST", `/accounts/${acc.id}/runner-check`, { ok: true, detail: "checked in test" });
   if (r.body.status !== "ready") throw new Error(JSON.stringify(r.body));
   return r.body;
 }
