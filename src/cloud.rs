@@ -292,9 +292,24 @@ pub fn shell_join(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// `ssh` binary; AGENT_WS_SSH swaps it (tests use a fake).
-pub fn ssh_cmd() -> Command {
-    Command::new(std::env::var("AGENT_WS_SSH").unwrap_or_else(|_| "ssh".into()))
+/// `ssh <opts> -- <host> <remote>`; AGENT_WS_SSH swaps the binary (tests use a fake).
+/// The host comes from the server, so it is checked here: a value like
+/// `-oProxyCommand=...` would otherwise run code on this device.
+pub fn ssh(host: &str, opts: &[&str], remote: &str) -> Result<Command> {
+    let ok = !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._@:[]-".contains(c));
+    if !ok {
+        return Err(coded_err(
+            ErrorCode::InvalidInput,
+            format!("refusing ssh host {host:?}: use a hostname, user@host or ssh config alias"),
+        ));
+    }
+    let mut cmd = Command::new(std::env::var("AGENT_WS_SSH").unwrap_or_else(|_| "ssh".into()));
+    cmd.args(opts).args(["--", host, remote]);
+    Ok(cmd)
 }
 
 /// Last `max` bytes of `s`, on a char boundary.
@@ -331,6 +346,22 @@ mod tests {
     fn shell_join_quotes() {
         let argv = ["echo", "it's", "a b", ""].map(String::from);
         assert_eq!(shell_join(&argv), r#"echo 'it'\''s' 'a b' ''"#);
+    }
+
+    #[test]
+    fn ssh_rejects_option_like_hosts() {
+        for bad in ["-oProxyCommand=touch /tmp/x", "a b", "", "host;rm", "-p22"] {
+            assert!(ssh(bad, &[], "true").is_err(), "{bad}");
+        }
+        let cmd = ssh("me@build-box.local", &["-o", "BatchMode=yes"], "true").unwrap();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["-o", "BatchMode=yes", "--", "me@build-box.local", "true"]
+        );
     }
 
     #[test]

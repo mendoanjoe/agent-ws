@@ -150,16 +150,14 @@ fn device_check(a: &Value, repo: Option<&Repo>) -> (bool, String) {
                 return (false, "set config host and workdir".into());
             }
             let probe = format!("test -d {}", cloud::shell_join(std::slice::from_ref(&dir)));
-            match cloud::ssh_cmd()
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    &host,
-                    &probe,
-                ])
-                .output()
+            let cmd = cloud::ssh(
+                &host,
+                &["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"],
+                &probe,
+            );
+            match cmd
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|mut c| c.output())
             {
                 Ok(o) if o.status.success() => (true, format!("ssh {host} works and {dir} exists")),
                 Ok(o) => (
@@ -381,8 +379,7 @@ fn execute(
                 cloud::shell_join(&[cfg("workdir")]),
                 cloud::shell_join(command)
             );
-            let out = cloud::ssh_cmd()
-                .args(["-o", "BatchMode=yes", &cfg("host"), &remote])
+            let out = cloud::ssh(&cfg("host"), &["-o", "BatchMode=yes"], &remote)?
                 .output()
                 .context("run ssh")?;
             use std::io::Write;
