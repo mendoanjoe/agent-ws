@@ -29,6 +29,10 @@ const money = (c) => (c == null ? h`<span class="unknown" title="The provider do
 const when = (t) => (t ? new Date(t).toLocaleString() : "—");
 const badge = (s) => h`<span class="badge ${s}">${s.replace("_", " ")}</span>`;
 
+// The sticky header's height, for the sticky #flash and scroll-padding-top (style.css).
+const header = document.querySelector("header");
+new ResizeObserver(() => document.documentElement.style.setProperty("--header-h", `${header.offsetHeight}px`)).observe(header);
+
 /** Feedback in #flash, outside #main, so it survives the re-render after an action. */
 function flash(msg, kind = "error") {
   const el = document.createElement("div");
@@ -36,6 +40,8 @@ function flash(msg, kind = "error") {
   el.setAttribute("role", kind === "error" ? "alert" : "status");
   el.textContent = msg;
   $("#flash").prepend(el);
+  // Sticky over the content: keep only the newest two.
+  while ($("#flash").children.length > 2) $("#flash").lastElementChild.remove();
   setTimeout(() => el.remove(), 8000);
 }
 
@@ -169,7 +175,8 @@ function readAccountForm(el, a = {}) {
   return out;
 }
 
-function openModal(tpl, onSubmit) {
+/** `opener`: focus key of the control that opened it (a row's Edit); focus returns there after Save's re-render. */
+function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focusKey) {
   render(modal, tpl);
   modal.showModal();
   modal.querySelector("#cancel")?.addEventListener("click", () => modal.close());
@@ -179,6 +186,7 @@ function openModal(tpl, onSubmit) {
       await onSubmit(e.target);
       modal.close();
       await route();
+      restoreFocus(opener ?? "");
     } catch (err) {
       modal.querySelector(".err")?.remove();
       e.target.insertAdjacentHTML("afterbegin", `<p class="err" role="alert">${esc(err.message)}</p>`);
@@ -250,7 +258,7 @@ async function accountsView() {
             <td data-label="Repos">${a.repo_allowlist.length ? a.repo_allowlist.join(", ") : h`<span class="warn">none allowed</span>`}</td>
             <td class="actions"><button data-verify="${a.id}" data-focus-key="verify:${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>
               <button class="secondary" data-toggle="${a.id}" data-on="${a.enabled ? 0 : 1}" data-focus-key="toggle:${a.id}">${a.enabled ? "Disable" : "Enable"}</button>
-              <button class="secondary" data-edit="${a.id}">Edit</button>
+              <button class="secondary" data-edit="${a.id}" data-focus-key="edit:${a.id}">Edit</button>
               <button class="danger" data-del="${a.id}" data-focus-key="del:${a.id}">Delete</button></td></tr>`;
           })}
           </tbody></table>` : h`<p class="muted">No accounts yet.</p>`}
@@ -268,7 +276,7 @@ async function accountsView() {
   main.querySelectorAll("[data-edit]").forEach((b) =>
     b.addEventListener("click", () => {
       const a = byId[b.dataset.edit];
-      openModal(h`<h2>Edit ${a.name}</h2>${accountForm(manifest(a.provider_id), a, devices)}`, (el) => api("PATCH", `/accounts/${a.id}`, readAccountForm(el, a)));
+      openModal(h`<h2>Edit ${a.name}</h2>${accountForm(manifest(a.provider_id), a, devices)}`, (el) => api("PATCH", `/accounts/${a.id}`, readAccountForm(el, a)), b.dataset.focusKey);
     }),
   );
   main.querySelectorAll("[data-verify]").forEach((b) =>
@@ -282,7 +290,10 @@ async function accountsView() {
   );
   main.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", act(async () => {
-      if (confirm(`Delete ${byId[b.dataset.del].name}? Accounts with task history are disabled instead.`)) await api("DELETE", `/accounts/${b.dataset.del}`);
+      const a = byId[b.dataset.del];
+      if (!confirm(`Delete ${a.name}? Accounts with task history are disabled instead.`)) return;
+      const r = await api("DELETE", `/accounts/${a.id}`);
+      flash(r.deleted ? `${a.name} deleted.` : `${a.name} has task history, so it was disabled instead of deleted.`, r.deleted ? "ok" : "info");
     })),
   );
 }
@@ -293,7 +304,7 @@ async function devicesView() {
   const devices = await api("GET", "/devices");
   render(main, h`<h1>Devices</h1>
     <section class="card"><h2>New device key</h2>
-      <form id="f" class="row wrap"><label>Device name <input name="name" required maxlength="80" placeholder="work-laptop"></label>
+      <form id="f" class="row wrap"><label>Device name <input name="name" required maxlength="80" placeholder="work-laptop" data-focus-key="new-device"></label>
         <label class="check"><input type="checkbox" name="read" checked> read</label>
         <label class="check"><input type="checkbox" name="run" checked> run</label>
         <label class="check" title="May report agent-ws doctor checks for accounts that name this device as their runner device"><input type="checkbox" name="doctor"> doctor</label>
@@ -310,6 +321,7 @@ async function devicesView() {
     const f = form(e.target);
     try {
       const r = await api("POST", "/devices", { name: f.name, scopes: ["read", "run", "doctor"].filter((s) => f[s]) });
+      e.target.reset();
       render(modal, h`<h2>Key for ${r.device.name}</h2>
         <p class="warn">Copy it now. It is stored only as a hash and cannot be shown again.</p>
         <div class="row"><input id="key" readonly value="${r.key}" aria-label="Device key"><button id="copy">Copy</button></div>
@@ -326,7 +338,8 @@ async function devicesView() {
         if (k) k.value = "";
         render(modal, h``);
         if (modal.open) modal.close();
-        route();
+        // Back to the form that opened it (its re-rendered name input), else the heading.
+        route().then(() => restoreFocus("new-device"));
       };
       modal.addEventListener("close", wipe, { once: true });
       modal.addEventListener("cancel", wipe, { once: true });

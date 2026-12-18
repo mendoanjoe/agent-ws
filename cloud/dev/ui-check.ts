@@ -66,6 +66,11 @@ const t1 = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace:
 await api("POST", `/tasks/${t1.task.id}/result`, { exit_code: 0, output_tail: "  42 passing (3s)\n", cost_cents: 0 }, dev.key);
 await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "refactor-api", provider: "local", command: ["cargo", "build"] }, dev.key);
 // A running job on the capped ssh box holds a $1.50 cost bound.
+// An account with task history and nothing running: Delete disables it (QA N6).
+const retired = await api("POST", "/accounts", { provider_id: "local", name: "retired-box", runner_device_id: dev.device.id, repo_allowlist: allow });
+await api("POST", `/accounts/${retired.id}/runner-check`, { ok: true, detail: "checked" }, dev.key);
+const old = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "old-job", account: "retired-box", command: ["true"] }, dev.key);
+await api("POST", `/tasks/${old.task.id}/result`, { exit_code: 0, output_tail: "", cost_cents: 0 }, dev.key);
 const held = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "e2e-suite", provider: "ssh", estimated_cost_cents: 150, command: ["make", "e2e"] }, dev.key);
 assert.equal(held.task?.estimated_cost_cents, 150, JSON.stringify(held));
 
@@ -235,6 +240,42 @@ try {
       writeFileSync(join(OUT, `${vp.name}-reconnect-ok.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
       report.push(`${vp.name}/accounts: Reconnect recovery message persists, focus restored: ok`);
     }
+
+    // QA N1 + N2: Edit → Save of a safe field keeps a verified ssh account ready (no doctor
+    // needed), and focus returns to that row's Edit button.
+    const bbId = await evaluate(`${row("buildbox-with-a-long-name")}.dataset.row`);
+    await evaluate(`document.querySelector('[data-focus-key="edit:${bbId}"]').click()`);
+    await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '${vp.name === "mobile" ? 160 : 150}'; f.requestSubmit(); })()`);
+    await waitFor(`!document.querySelector('#modal').open`);
+    await waitFor(`document.activeElement?.dataset.focusKey === 'edit:${bbId}'`);
+    assert.equal(await state("buildbox-with-a-long-name"), "ready", "a priority-only save keeps it verified");
+    report.push(`${vp.name}/accounts: Edit → Save keeps a verified account ready; focus back on its Edit button: ok`);
+
+    // QA N3 + N7: an action far below the fold still shows its feedback on screen, clear of the
+    // sticky header; scrolled-to rows are not hidden under the header.
+    const headerBottom = await evaluate(`document.querySelector('header').getBoundingClientRect().bottom`);
+    assert.ok((await evaluate(`parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)`)) >= headerBottom, "scroll-padding-top covers the sticky header");
+    await evaluate(`${row("vers-lab")}.querySelector('[data-verify]').scrollIntoView({ block: 'start' })`);
+    await sleep(100);
+    assert.ok((await evaluate(`${row("vers-lab")}.querySelector('[data-verify]').getBoundingClientRect().top`)) >= headerBottom, "the scrolled-to button is below the header");
+    const scrolled = await evaluate(`window.scrollY`);
+    await evaluate(`${row("vers-lab")}.querySelector('[data-verify]').click()`);
+    await waitFor(`[...document.querySelectorAll('#flash .flash')].some((f) => f.innerText.startsWith('vers-lab: needs_setup'))`);
+    await sleep(200);
+    const box = await evaluate(`(() => { const r = [...document.querySelectorAll('#flash .flash')].find((f) => f.innerText.startsWith('vers-lab: needs_setup')).getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; })()`);
+    assert.ok(box.top >= headerBottom - 1 && box.bottom <= vp.height, `${vp.name}: feedback visible at scrollY ${scrolled}: ${JSON.stringify(box)}`);
+    assert.equal(await evaluate(`document.querySelector('#flash').getAttribute('role')`), "status");
+    writeFileSync(join(OUT, `${vp.name}-flash-below-fold.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+    report.push(`${vp.name}/accounts: feedback visible for an action at scrollY ${scrolled}, rows clear of the sticky header: ok`);
+
+    // QA N6: Delete of an account with history says it was disabled instead.
+    await evaluate(`window.confirm = () => true`);
+    const retiredId = await evaluate(`${row("retired-box")}.dataset.row`);
+    await evaluate(`document.querySelector('[data-focus-key="del:${retiredId}"]').click()`);
+    await waitFor(`[...document.querySelectorAll('#flash .flash')].some((f) => f.innerText === 'retired-box has task history, so it was disabled instead of deleted.')`);
+    assert.equal(await state("retired-box"), "disabled");
+    report.push(`${vp.name}/accounts: Delete with history says it disabled the account: ok`);
     // Honest money: unknown spend renders as "unknown", free provider as $0.00, reserved shown.
     await evaluate(`location.hash = '#usage'`);
     await waitFor(`document.querySelector('#nav a.active')?.hash === '#usage'`);
@@ -259,7 +300,10 @@ try {
     await waitFor(`!document.querySelector('#modal').open`);
     await waitFor(`!!document.querySelector('[data-device="phone-${vp.name}"]')`);
     assert.ok(await evaluate(`!document.querySelector('#modal #key') && !document.querySelector('#modal').innerHTML.includes('aws_')`), "Done: the key is gone from the DOM");
-    report.push(`${vp.name}/device-key-modal: ok (fits viewport, key cleared on Done, new device listed)`);
+    // QA N4 + N5: focus back in the (emptied) device-name field.
+    await waitFor(`document.activeElement?.name === 'name' && document.activeElement.closest('#f') !== null`);
+    assert.equal(await evaluate(`document.querySelector('#f').name.value`), "", "device name cleared");
+    report.push(`${vp.name}/device-key-modal: ok (fits viewport, key cleared on Done, new device listed, focus back on an empty name field)`);
 
     // F4: Escape also wipes the key from the DOM and lists the new device without a reload.
     await evaluate(`(() => { const f = document.querySelector('#f'); f.name.value = 'esc-${vp.name}'; f.doctor.checked = true; f.requestSubmit(); })()`);
@@ -272,6 +316,8 @@ try {
     assert.equal(await evaluate(`document.querySelector('#key')?.value ?? ''`), "", "no key value left after Escape");
     assert.ok(!(await evaluate(`document.documentElement.outerHTML`)).includes(escKey), "no plaintext key anywhere in the DOM");
     assert.match(await evaluate(`document.querySelector('[data-device="esc-${vp.name}"]').innerText`), /read, run, doctor/);
+    await waitFor(`document.activeElement?.name === 'name' && document.activeElement.closest('#f') !== null`);
+    assert.equal(await evaluate(`document.querySelector('#f').name.value`), "", "device name cleared");
     report.push(`${vp.name}/device-key-modal: Escape clears the key from the DOM and lists the device at once: ok`);
 
     // F5: after Revoke the button is gone; focus lands on the view heading, not <body>.

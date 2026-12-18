@@ -89,12 +89,15 @@ sv links set production https://<worker>
 `VERS_KEY_WORK`). Local-runner providers (local, ssh, colab) take none. Another provider's
 prefix, `BOOTSTRAP_TOKEN`, `DB` and `ASSETS` are refused (`400`), and the Worker checks
 the rule again before it reads the secret, so an account can never make it send another
-binding. Raw-looking values and config keys such as `api_key` are refused. Changing
-`secret_ref`, config or the runner device resets the account to `unverified`. Adding a
+binding. Raw-looking values and config keys such as `api_key` are refused. Changing what
+was verified (name, `secret_ref`, config values, repo allowlist or runner device) resets
+the account to `unverified`; saving the Edit form with only priority, caps, spend, limits
+or enabled changed keeps it verified (the Worker compares values). Adding a
 new key needs `sv push cf` (a secret update), not a code deploy.
 
 The device key reaches `curl` on file descriptor 3 and a request body on stdin, so neither
-shows up in `ps`. Every state-changing dashboard request (cookie session) must carry this
+shows up in `ps`. curl always runs with `-q` first, so `~/.curlrc` (a proxy, `--insecure`,
+extra headers) cannot change a request. Every state-changing dashboard request (cookie session) must carry this
 site's `Origin`; a missing or cross-site one is refused (`403`). CLI requests with a device
 key are not affected.
 
@@ -104,19 +107,35 @@ key are not affected.
   commands, its allowlist has the repo, and it is under its concurrency slots,
   daily job limit and cost cap.
 - Candidates are tried in priority order (lower first). A slot is one
-  conditional `INSERT`, so concurrent requests cannot overbook. A managed task's
-  lease is 2 hours; a local-runner (local, ssh, colab) task's lease is 15 minutes
-  (`RUNNER_LEASE_MS`), renewed by the CLI's heartbeat (`POST /tasks/:id/heartbeat`,
-  every 60 s or `AGENT_WS_HEARTBEAT_MS`) while the command runs. A heartbeat answer of
-  cancelled, ended, expired (`409`/`404`) or a rejected key (`401`/`403`) stops the
-  command's process group (TERM, then KILL after 2 s).
+  conditional `INSERT`, so concurrent requests cannot overbook. A local-runner task's
+  lease (local, ssh and colab alike) is 15 minutes (`RUNNER_LEASE_MS`). The CLI runs every
+  local-runner command under one supervisor that renews it with a heartbeat
+  (`POST /tasks/:id/heartbeat`, every 60 s or `AGENT_WS_HEARTBEAT_MS`) for as long as the
+  process is alive, and stops renewing once it is reaped; a `local` command therefore
+  runs in its own process group with stdin closed, like ssh/colab. A heartbeat or poll
+  answer of cancelled, ended, expired (`409`/`404`) or a rejected key (`401`/`403`) stops
+  the command's process group (TERM, then KILL after 2 s) and `run` exits non-zero with the
+  server's state. Tested with the lease scaled down (`RUNNER_LEASE_MS=1500`, a 4 s run).
+- A managed task's lease is 15 minutes. Every provider fetch is aborted after 310 s
+  (the exec cap is 300 s); no answer in time fails the task, charged its estimate (it may
+  have run). When the client disconnects, `ctx.waitUntil` asks the runtime to let the
+  exec finish and settle. **Production limit, not verified locally:** Cloudflare bounds
+  how long `waitUntil` work may continue after the response, and may cut a handler off
+  sooner than a 300 s exec. Then the task stays `running` (a managed command cannot be
+  cancelled) until its lease expires; the next sweep fails it and charges its estimate
+  once. Nothing re-dispatches a managed command, and a late provider answer changes
+  nothing (settlement is conditional). Local `wrangler dev` (workerd) does not cancel a
+  handler on client disconnect, so `dev/disconnect-check.ts` cannot show either case; the
+  cut-off path is covered by `test/lifecycle.test.ts` with a simulated lease expiry.
 - Request ids: every `agent-ws run` sends a `client_request_id` (`--request-id` to set
   it). The same id with the same request returns the task already made (no second
   reservation, exec or charge); with a different request it is `409`. The CLI waits up
   to 360 s for `POST /tasks` (the Worker's provider timeout is 300 s); on a timeout,
   dropped connection or Ctrl-C it prints the request id: `agent-ws cancel --request-id ID`
   or a retry with `--request-id ID` settles it (`GET /api/v1/tasks?client_request_id=ID`).
-  A managed exec keeps settling after the client goes away (`ctx.waitUntil`).
+  A replayed managed task still `reserved` was never handed to the provider and will
+  not run (cancel it, uncharged); one that is `running` is at the provider and settles
+  when it returns (see the managed lease above).
 - Paid providers are skipped unless the request says `allow_paid`
   (`agent-ws run --allow-paid`), even when the account is named. A full free
   account never spills over to a paid one.
@@ -144,7 +163,13 @@ key are not affected.
   before the command is spawned, after every gate (Colab session, binary, ssh). Before
   that, cancel, Ctrl-C, a failed gate and lease expiry release the reservation
   **without charging**. After it, cancel (CLI, dashboard or owner), Ctrl-C and lease
-  expiry charge the estimate once, atomically. A managed provider failure before a result
+  expiry charge the estimate once, atomically. The runner may say `never_ran` on cancel
+  only before the server recorded the start; after it the cancel is refused (`409`) and
+  the task is settled the normal, charged way. The check is in the cancel SQL, so a race
+  with `/start` is decided by the server. The CLI sends `never_ran` only when no start was
+  confirmed; if its `/start` answer was lost and the server refuses `never_ran`, it
+  cancels again without it (charged once). A Colab session that vanishes after start is
+  therefore charged; one missing at the pre-start check is not. A managed provider failure before a result
   (unreachable, non-2xx) is uncharged; a managed command already sent to the provider
   cannot be cancelled (it settles when it returns), and a 2xx answer that cannot be read
   is charged the estimate.

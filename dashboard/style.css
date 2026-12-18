@@ -15,7 +15,11 @@ nav[hidden] { display: none; }
 nav a { color: var(--muted); text-decoration: none; padding: .25rem 0; }
 nav a.active { color: var(--fg); border-bottom: 2px solid var(--accent); }
 main { max-width: 1200px; margin: 0 auto; padding: 1.25rem; }
-#flash { max-width: 1200px; margin: 0 auto; padding: 0 1.25rem; }
+/* --header-h is set from the header's real height (app.js); keeps focused or scrolled-to rows
+   clear of the sticky header, and action feedback in view wherever the action was. */
+html { scroll-padding-top: calc(var(--header-h, 4rem) + .75rem); }
+#flash { max-width: 1200px; margin: 0 auto; padding: 0 1.25rem; position: sticky; top: var(--header-h, 0); z-index: 1; }
+#flash .flash { background: var(--card); box-shadow: 0 4px 12px rgb(0 0 0 / .35); }
 #flash:empty { display: none; }
 #flash .flash { margin: 1rem 0 0; }
 h1 { font-size: 1.4rem; margin: .25rem 0 .75rem; }
