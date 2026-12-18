@@ -6,8 +6,9 @@
 //! Each account therefore runs it with its own HOME/XDG dirs, its own `--config`
 //! sessions file, `--auth adc` reading Application Default Credentials from its own
 //! `CLOUDSDK_CONFIG`, and the null keyring backend so no token reaches the shared
-//! keychain. `colab ssh -s NAME` creates a runtime when NAME is missing, so callers
-//! must check [`has_session`] against `colab sessions` first.
+//! keychain. Only `colab ssh -s NAME -- CMD` is used: with a command the CLI (0.8.0)
+//! never creates a runtime (exit 2, see [`vanished`]); interactive and `--proxy-mode`
+//! `colab ssh` can. Callers still check [`has_session`] against `colab sessions` first.
 
 use crate::{ErrorCode, coded_err};
 use anyhow::{Context, Result};
@@ -35,6 +36,12 @@ pub fn profile(account_id: &str) -> Result<PathBuf> {
         .with_context(|| format!("create {}", dir.display()))?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    // The daily update check prints a banner into `colab sessions` stdout and calls out.
+    let settings = dir.join("home/.config/colab-cli/settings.json");
+    if !settings.exists() {
+        std::fs::create_dir_all(settings.parent().context("settings dir")?)?;
+        std::fs::write(&settings, "{\"enable_update_check\": false}\n")?;
+    }
     Ok(dir)
 }
 
@@ -87,29 +94,124 @@ pub fn token_path(dir: &Path) -> PathBuf {
     dir.join("gcloud/application_default_credentials.json")
 }
 
-/// Whether `colab sessions` output lists `name` as a whole word.
-// shortcut: matches a whole token on any line; switch to a JSON listing if the CLI adds one.
-pub fn has_session(listing: &str, name: &str) -> bool {
-    !name.is_empty()
-        && listing.lines().any(|l| {
-            l.split(|c: char| c.is_whitespace() || "|,[]()│".contains(c))
-                .any(|t| t == name)
-        })
+/// Whether `colab sessions` lists exactly one session whose name cell is `name`.
+///
+/// google-colab-cli 0.8.0 (`commands/session.py`, `_format_session_line`) prints no
+/// header: one row per assignment, `[NAME] ENDPOINT | Hardware: X | Shape: Y |
+/// Variant: Z[ | Status: W]` (`?` = orphan). `[colab] ...` notices (no sessions,
+/// pruned, update banner) and blank lines are skipped. Anything else, an empty
+/// listing or the name twice is an error, so the caller never runs `colab ssh`.
+pub fn has_session(listing: &str, name: &str) -> Result<bool> {
+    let bad = |why: String| {
+        coded_err(
+            ErrorCode::Unavailable,
+            format!("unrecognised `colab sessions` output ({why}); refusing to run"),
+        )
+    };
+    let (mut rows, mut found) = (0, 0);
+    for line in listing.lines().map(str::trim_end) {
+        if line.is_empty() {
+            continue;
+        }
+        let row = line.strip_prefix('[').and_then(|l| l.split_once("] "));
+        let cells: Vec<&str> = row.map_or(Vec::new(), |(_, rest)| rest.split(" | ").collect());
+        let is_row = matches!(cells.len(), 4 | 5)
+            && !cells[0].is_empty()
+            && !cells[0].contains(char::is_whitespace)
+            && cells[1].starts_with("Hardware: ")
+            && cells[2].starts_with("Shape: ")
+            && cells[3].starts_with("Variant: ")
+            && cells.get(4).is_none_or(|c| c.starts_with("Status: "));
+        if is_row {
+            rows += 1;
+            found += usize::from(row.is_some_and(|(n, _)| n == name));
+        } else if line.starts_with("[colab] ") {
+            rows += 1; // a notice still proves this is the CLI's own output
+        } else {
+            return Err(bad(format!("line {line:?}")));
+        }
+    }
+    match (rows, found) {
+        (0, _) => Err(bad("empty".into())),
+        (_, 0) => Ok(false),
+        (_, 1) => Ok(true),
+        _ => Err(bad(format!("session {name:?} listed {found} times"))),
+    }
+}
+
+/// `colab ssh -s NAME -- CMD` on a session that is gone: the CLI resolves it with
+/// `ignore_missing_session`, prints this on stderr and exits 2 without creating one.
+pub fn vanished(code: i32, output: &str, name: &str) -> bool {
+    code == 2
+        && output
+            .lines()
+            .any(|l| l.starts_with(&format!("[colab] session '{name}' not found.")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A row exactly as `_format_session_line` prints it.
+    fn row(name: &str, endpoint: &str, hw: &str) -> String {
+        format!("[{name}] {endpoint} | Hardware: {hw} | Shape: Standard | Variant: GPU\n")
+    }
+
     #[test]
-    fn session_listing_matches_whole_names_only() {
-        let out = "NAME        ACCEL  STATUS\nmy-gpu      T4     running\n[?] orphan  -\n";
-        assert!(has_session(out, "my-gpu"));
-        assert!(has_session(out, "orphan"));
-        assert!(!has_session(out, "my"));
-        assert!(!has_session(out, "gpu"));
-        assert!(!has_session("No active sessions.\n", "my-gpu"));
-        assert!(!has_session("a  b\n", ""));
+    fn session_name_cell_must_match_exactly() {
+        let out = row("gpu-t4", "gpu-t4-s-abc", "T4") + &row("?", "m-orphan", "CPU");
+        assert!(has_session(&out, "gpu-t4").unwrap());
+        assert!(!has_session(&out, "gpu").unwrap(), "prefix of another name");
+        assert!(
+            !has_session(&row("gpu", "e1", "T4"), "gpu-t4").unwrap(),
+            "longer than listed"
+        );
+        assert!(has_session(&row("gpu", "e1", "T4"), "gpu").unwrap());
+        // The token only in other cells (endpoint, hardware, variant) never matches.
+        let other = row("other", "gpu-endpoint", "gpu")
+            + "[other2] e2 | Hardware: T4 | Shape: Standard | Variant: gpu | Status: gpu\n";
+        assert!(!has_session(&other, "gpu").unwrap());
+        assert!(
+            check_session("?").is_err(),
+            "the orphan marker can never be a target"
+        );
+        // Notices and the update banner are not rows; with them alone nothing matches.
+        let notices = "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n\n[colab] Pruned 1 stale local session(s).\n";
+        assert!(!has_session(notices, "gpu").unwrap());
+        assert!(has_session(&(notices.to_owned() + &row("gpu", "e", "T4")), "gpu").unwrap());
+        assert!(!has_session("[colab] No active sessions found on server.\n", "gpu").unwrap());
+        // A session literally named "colab" is a row, not a notice.
+        assert!(has_session(&row("colab", "e", "CPU"), "colab").unwrap());
+    }
+
+    #[test]
+    fn unparseable_or_ambiguous_listings_fail_closed() {
+        for bad in [
+            "",
+            "\n\n",
+            "NAME  ACCEL  STATUS\ngpu   T4     running\n", // a table we do not know
+            "gpu\n",
+            "[gpu] e1 | Hardware: T4\n", // truncated row
+            "[gpu] e 1 | Hardware: T4 | Shape: Standard | Variant: GPU\n",
+            "[gpu] e1 | Hardware: T4 | Shape: Standard | Variant: GPU | Extra: x\n",
+            "Traceback (most recent call last):\n",
+        ] {
+            assert!(has_session(bad, "gpu").is_err(), "{bad:?}");
+        }
+        let twice = row("gpu", "e1", "T4") + &row("gpu", "e2", "L4");
+        let e = has_session(&twice, "gpu").unwrap_err();
+        assert!(format!("{e:#}").contains("listed 2 times"));
+        assert_eq!(crate::error_code(&e), ErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn vanished_session_is_the_clis_exit_2_message_only() {
+        let msg =
+            "[colab] session 'gpu' not found. Run `colab sessions` to list active sessions.\n";
+        assert!(vanished(2, msg, "gpu"));
+        assert!(!vanished(1, msg, "gpu"));
+        assert!(!vanished(2, msg, "gpu-t4"));
+        assert!(!vanished(2, "remote command failed\n", "gpu"));
     }
 
     #[test]

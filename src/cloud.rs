@@ -137,12 +137,23 @@ pub fn normalize_url(url: &str) -> Result<String> {
 
 /// One API call. Errors carry the server's code in the message and a mapped ErrorCode.
 pub fn call(s: &Session, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    call_within(s, method, path, body, 120)
+}
+
+/// [`call`] that gives up after `max_secs` (cleanup paths must not hang).
+pub fn call_within(
+    s: &Session,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    max_secs: u32,
+) -> Result<Value> {
     let url = format!("{}{API_PREFIX}{path}", s.url);
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
         "--max-time",
-        "120",
+        &max_secs.to_string(),
         "-X",
         method,
         "-H",

@@ -407,22 +407,90 @@ impl Drop for StdoutToStderr {
 /// How often a running command checks whether its task was cancelled.
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Runs a runner child, copying its output through and capturing it. Every
-/// CANCEL_POLL it reads the task and kills the child once the task is cancelled.
-/// Returns (exit code, output, cancelled).
+/// The signal that interrupted `run` (SIGINT/SIGTERM), 0 if none.
+static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_interrupt(sig: libc::c_int) {
+    // Only an atomic store: async-signal-safe. The supervise loop does the rest.
+    INTERRUPTED.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
+
+/// While alive, Ctrl-C and SIGTERM set [`INTERRUPTED`] instead of killing agent-ws,
+/// so it can stop the command, release the reservation and exit 130.
+struct InterruptGuard([libc::sighandler_t; 2]);
+
+impl InterruptGuard {
+    fn new() -> Self {
+        INTERRUPTED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let h = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: installs a handler that only stores to an atomic.
+        unsafe {
+            Self([
+                libc::signal(libc::SIGINT, h),
+                libc::signal(libc::SIGTERM, h),
+            ])
+        }
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the handlers saved in `new`.
+        unsafe {
+            libc::signal(libc::SIGINT, self.0[0]);
+            libc::signal(libc::SIGTERM, self.0[1]);
+        }
+    }
+}
+
+/// How a supervised command ended.
+#[derive(PartialEq, Debug)]
+enum Ended {
+    Ran,
+    /// The task was cancelled elsewhere; the command was stopped.
+    Cancelled,
+    /// Ctrl-C / SIGTERM here; the command was stopped.
+    Interrupted,
+}
+
+/// Stops the child's whole process group (SIGTERM, then SIGKILL after 2 s) and reaps it.
+fn stop_group(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    let pg = -(child.id() as libc::pid_t);
+    // SAFETY: signals only the process group created for this child.
+    unsafe { libc::kill(pg, libc::SIGTERM) };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        if let Some(st) = child.try_wait()? {
+            unsafe { libc::kill(pg, libc::SIGKILL) }; // stragglers that ignored SIGTERM
+            return Ok(st);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    unsafe { libc::kill(pg, libc::SIGKILL) };
+    child.wait()
+}
+
+/// Runs a runner child in its own process group, copying its output through and
+/// capturing it. Every CANCEL_POLL it reads the task and stops the child once the
+/// task is cancelled; Ctrl-C/SIGTERM (see [`InterruptGuard`]) stops it at once.
 fn supervise(
     mut cmd: std::process::Command,
     what: &str,
     s: &Session,
     id: &str,
-) -> Result<(i32, String, bool)> {
+) -> Result<(i32, String, Ended)> {
     use std::io::{Read, Write};
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = cmd.spawn().with_context(|| format!("run {what}"))?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let pump = |mut src: Box<dyn Read + Send>, to_stdout: bool| {
@@ -448,25 +516,29 @@ fn supervise(
         pump(Box::new(child.stdout.take().context("stdout")?), true),
         pump(Box::new(child.stderr.take().context("stderr")?), false),
     ];
-    let mut cancelled = false;
+    let mut ended = Ended::Ran;
     let mut last = std::time::Instant::now();
     let status = loop {
+        if interrupted() {
+            ended = Ended::Interrupted;
+            break stop_group(&mut child)?;
+        }
         if let Some(st) = child.try_wait()? {
             break st;
         }
-        if !cancelled && last.elapsed() >= CANCEL_POLL {
+        if last.elapsed() >= CANCEL_POLL {
             last = std::time::Instant::now();
-            if let Ok(t) = cloud::call(s, "GET", &format!("/tasks/{id}"), None)
+            if let Ok(t) = cloud::call_within(s, "GET", &format!("/tasks/{id}"), None, 10)
                 && t["state"] == "cancelled"
             {
-                cancelled = true;
-                let _ = child.kill();
+                ended = Ended::Cancelled;
+                break stop_group(&mut child)?;
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    // A killed child's own children may still hold the pipes: don't wait on them.
-    if !cancelled {
+    // A stopped group's escaped children (setsid) could still hold the pipes: don't wait on them.
+    if ended == Ended::Ran {
         for p in pumps {
             let _ = p.join();
         }
@@ -476,7 +548,7 @@ fn supervise(
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     let text = String::from_utf8_lossy(&captured.lock().map(|c| c.clone()).unwrap_or_default())
         .into_owned();
-    Ok((code, text, cancelled))
+    Ok((code, text, ended))
 }
 
 /// The Colab account's existing session, checked with `colab sessions` in its own
@@ -509,7 +581,7 @@ fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
             ),
         ));
     }
-    if !colab::has_session(&String::from_utf8_lossy(&out.stdout), &session) {
+    if !colab::has_session(&String::from_utf8_lossy(&out.stdout), &session)? {
         return Err(coded_err(
             ErrorCode::NotFound,
             format!(
@@ -520,14 +592,14 @@ fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
     Ok((dir, session))
 }
 
-/// Runs the command for a local-runner task; returns (exit code, output, cancelled).
+/// Runs the command for a local-runner task; returns (exit code, output, how it ended).
 fn execute(
     s: &Session,
     created: &Value,
     repo: Option<&Repo>,
     ws: &str,
     command: &[String],
-) -> Result<(i32, String, bool)> {
+) -> Result<(i32, String, Ended)> {
     let account = &created["account"];
     let id = created["task"]["id"].as_str().unwrap_or("");
     match account["provider_id"].as_str().unwrap_or("") {
@@ -545,7 +617,7 @@ fn execute(
             Ok((
                 code,
                 repo.run_log(ws, cloud::OUTPUT_TAIL)?.unwrap_or_default(),
-                false,
+                Ended::Ran,
             ))
         }
         "ssh" => {
@@ -561,15 +633,83 @@ fn execute(
         "colab" => {
             let (dir, session) = colab_target(account)?;
             // One argument after `--` is a remote shell line (Colab CLI README), so quote argv into it.
+            // Always with `-- CMD` (never interactive or --proxy-mode): that path only
+            // resolves an existing session and exits 2 when it is gone; it never creates one.
             let mut cmd = colab::command(&dir, &["ssh", "-s", &session, "--"]);
             cmd.arg(cloud::shell_join(command));
-            supervise(cmd, "colab ssh", s, id)
+            let (code, text, ended) = supervise(cmd, "colab ssh", s, id)?;
+            if ended == Ended::Ran && colab::vanished(code, &text, &session) {
+                return Err(coded_err(
+                    ErrorCode::NotFound,
+                    format!(
+                        "Colab session {session:?} stopped before the command ran; nothing ran and no runtime was created"
+                    ),
+                ));
+            }
+            Ok((code, text, ended))
         }
         other => Err(coded_err(
             ErrorCode::InvalidInput,
             format!("this CLI cannot run {other} tasks"),
         )),
     }
+}
+
+/// After Ctrl-C/SIGTERM stopped the command: release the reservation uncharged
+/// (bounded wait), say what is known about the remote state, exit 130.
+fn report_interrupt(s: &Session, id: &str, json: bool) -> Result<i32> {
+    let how = match INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+        libc::SIGTERM => "SIGTERM",
+        _ => "Ctrl-C",
+    };
+    let get = || cloud::call_within(s, "GET", &format!("/tasks/{id}"), None, 10);
+    let unreachable = |e: anyhow::Error| {
+        (
+            json!({ "id": id, "state": "unknown" }),
+            format!(
+                "command stopped, but the cloud API could not be reached ({e:#}), so the task may still hold its reservation; run `agent-ws cancel {id}` once it is reachable, otherwise its 2 h lease expires it, uncharged"
+            ),
+        )
+    };
+    let cancel = cloud::call_within(
+        s,
+        "POST",
+        &format!("/tasks/{id}/cancel"),
+        Some(&json!({})),
+        10,
+    );
+    let (mut task, note) = match cancel {
+        Ok(t) => (
+            t,
+            "command stopped; reservation released, nothing charged".into(),
+        ),
+        // Already finished or cancelled elsewhere: settled once by the server, nothing to release.
+        Err(e)
+            if matches!(
+                agent_ws::error_code(&e),
+                ErrorCode::Conflict | ErrorCode::NotFound
+            ) =>
+        {
+            match get() {
+                Ok(t) => {
+                    let note = format!(
+                        "command stopped; the task had already ended ({}), nothing more released or charged",
+                        t["state"].as_str().unwrap_or("?")
+                    );
+                    (t, note)
+                }
+                Err(e) => unreachable(e),
+            }
+        }
+        Err(e) => unreachable(e),
+    };
+    task["interrupted"] = json!(how);
+    task["note"] = json!(note);
+    if json {
+        println!("{}", serde_json::to_string(&task)?);
+    }
+    eprintln!("agent-ws: {how}: task {id}: {note}");
+    Ok(130)
 }
 
 pub fn run(json: bool, o: RunOpts) -> Result<i32> {
@@ -614,12 +754,19 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         }
         task.clone()
     } else {
+        let provider = created["account"]["provider_id"].as_str().unwrap_or("");
+        // The local provider keeps its own Ctrl-C handling (exec ignores it, the command gets it).
+        // Held until this function returns, so a second Ctrl-C during cleanup is also caught.
+        let interrupts = matches!(provider, "ssh" | "colab").then(InterruptGuard::new);
         let ran = {
             let _guard = json.then(StdoutToStderr::new);
             execute(&s, &created, repo.as_ref(), &ws, &o.command)
         };
+        if interrupts.is_some() && interrupted() {
+            return report_interrupt(&s, &id, json);
+        }
         let (code, output) = match ran {
-            Ok((_, _, true)) => {
+            Ok((_, _, Ended::Cancelled | Ended::Interrupted)) => {
                 // Cancelled elsewhere: the reservation is already released; nothing to report.
                 let t = cloud::call(&s, "GET", &format!("/tasks/{id}"), None)?;
                 if json {
@@ -629,7 +776,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
                 }
                 return Ok(130);
             }
-            Ok((c, out, false)) => (c, out),
+            Ok((c, out, Ended::Ran)) => (c, out),
             Err(e) => {
                 // It never started (gate, missing tool, bad config): release it uncharged.
                 let _ = cloud::call(&s, "POST", &format!("/tasks/{id}/cancel"), Some(&json!({})));
