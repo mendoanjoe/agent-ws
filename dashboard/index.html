@@ -20,6 +20,8 @@
       <button id="logout" class="link">Sign out</button>
     </nav>
   </header>
+  <!-- Outside #main, so action feedback survives the view re-render that follows it. -->
+  <div id="flash" role="status" aria-live="polite"></div>
   <main id="main" aria-live="polite"></main>
   <dialog id="modal"></dialog>
 </body>

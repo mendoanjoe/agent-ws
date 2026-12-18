@@ -40,6 +40,7 @@ P=$(mktemp -d)
 wrangler d1 migrations apply agent-ws-cloud --local --persist-to "$P"
 wrangler dev --local --persist-to "$P" --var BOOTSTRAP_TOKEN:<dev token>   # /api/v1/... and the dashboard
 wrangler deploy --dry-run --outdir "$P/out"                                 # bundle check, no upload
+node dev/disconnect-check.ts   # workerd: a client drops mid managed exec, with and without waitUntil
 ```
 
 ## First run
@@ -49,9 +50,16 @@ wrangler deploy --dry-run --outdir "$P/out"                                 # bu
    Bootstrap works once; there is no signup. Without `BOOTSTRAP_TOKEN` bootstrap is disabled.
 3. Providers: add named accounts, set priority, limits, cost cap and the repo allowlist
    (`github.com/owner/repo` or `github.com/owner/*`; an empty list allows nothing).
-4. Devices: create a key per device. It is shown once.
-5. On the device: `agent-ws login --url https://<worker>` (paste the key; input is hidden),
+4. Devices: create a key per device. It is shown once. Scopes: `read`, `run`, and opt-in
+   `doctor` (may report `agent-ws doctor` checks).
+5. Local-runner accounts (local, ssh, colab): pick their **runner device** (Edit). Only that
+   device, with the `doctor` scope, or the owner can change the account's readiness;
+   any other device gets `403`.
+6. On the device: `agent-ws login --url https://<worker>` (paste the key; input is hidden),
    then `agent-ws doctor`, `agent-ws list --cloud`, `agent-ws run -- npm test`.
+   The URL must be `https://`; plain `http://` works only for exactly `localhost`,
+   `127.0.0.1` or `[::1]`. This holds for `--url`, `AGENT_WS_API_URL` and the saved
+   `~/.agent-ws/cloud.json`, and is checked before any request.
 
 ## Deploy (by a human; not run by agents)
 
@@ -76,10 +84,19 @@ sv links set production https://<worker>
 | SSH keys | ssh-agent / `~/.ssh` on the device; never sent | device |
 | Colab Google sign-in | per-account ADC token `~/.agent-ws/colab/<account-id>/gcloud/application_default_credentials.json`; null keyring, own HOME and sessions file | device |
 
-`secret_ref` must look like `VERS_KEY_WORK`; raw-looking values and config
-keys such as `api_key` are refused. Changing `secret_ref` or config resets the
-account to `unverified`. Adding a new key needs `sv push cf` (a secret update),
-not a code deploy.
+`secret_ref` names a Worker secret under the provider's own prefix: `VERS_…` for vers,
+`BOAT_…`, `INSTABOX_…`, `FREESTYLE_…` (uppercase `A-Z 0-9 _`, up to 64 characters, e.g.
+`VERS_KEY_WORK`). Local-runner providers (local, ssh, colab) take none. Another provider's
+prefix, `BOOTSTRAP_TOKEN`, `DB` and `ASSETS` are refused (`400`), and the Worker checks
+the rule again before it reads the secret, so an account can never make it send another
+binding. Raw-looking values and config keys such as `api_key` are refused. Changing
+`secret_ref`, config or the runner device resets the account to `unverified`. Adding a
+new key needs `sv push cf` (a secret update), not a code deploy.
+
+The device key reaches `curl` on file descriptor 3 and a request body on stdin, so neither
+shows up in `ps`. Every state-changing dashboard request (cookie session) must carry this
+site's `Origin`; a missing or cross-site one is refused (`403`). CLI requests with a device
+key are not affected.
 
 ## Scheduling rules
 
@@ -87,13 +104,27 @@ not a code deploy.
   commands, its allowlist has the repo, and it is under its concurrency slots,
   daily job limit and cost cap.
 - Candidates are tried in priority order (lower first). A slot is one
-  conditional `INSERT`, so concurrent requests cannot overbook. Leases expire
-  after 2 hours if a runner disappears.
+  conditional `INSERT`, so concurrent requests cannot overbook. A managed task's
+  lease is 2 hours; a local-runner (local, ssh, colab) task's lease is 15 minutes
+  (`RUNNER_LEASE_MS`), renewed by the CLI's heartbeat (`POST /tasks/:id/heartbeat`,
+  every 60 s or `AGENT_WS_HEARTBEAT_MS`) while the command runs. A heartbeat answer of
+  cancelled, ended, expired (`409`/`404`) or a rejected key (`401`/`403`) stops the
+  command's process group (TERM, then KILL after 2 s).
+- Request ids: every `agent-ws run` sends a `client_request_id` (`--request-id` to set
+  it). The same id with the same request returns the task already made (no second
+  reservation, exec or charge); with a different request it is `409`. The CLI waits up
+  to 360 s for `POST /tasks` (the Worker's provider timeout is 300 s); on a timeout,
+  dropped connection or Ctrl-C it prints the request id: `agent-ws cancel --request-id ID`
+  or a retry with `--request-id ID` settles it (`GET /api/v1/tasks?client_request_id=ID`).
+  A managed exec keeps settling after the client goes away (`ctx.waitUntil`).
 - Paid providers are skipped unless the request says `allow_paid`
   (`agent-ws run --allow-paid`), even when the account is named. A full free
   account never spills over to a paid one.
 - Spend `null` means unknown, never 0. Accounts created with a cost cap (and free
-  providers) count spend from 0; an owner can reset it (`PATCH spent_cents`).
+  providers) count spend from 0. Adding a cap later leaves unknown spend unknown (runs
+  stay refused, `COST_UNKNOWN`, and the dashboard warns); removing a cap keeps the spend
+  history. An owner sets a baseline explicitly (`PATCH spent_cents`, in the dashboard's
+  Edit form behind a confirmation).
 - **What a cost cap is:** a gate on *estimated upper bounds at reservation time*. It
   decides whether a run may start. It cannot limit or guarantee what a provider actually
   bills: agent-ws never sees the provider's invoice, managed providers and Colab report no
@@ -105,21 +136,26 @@ not a code deploy.
   fit but not together: one gets `LIMIT_EXCEEDED` (`COST_CAP_REACHED`).
 - Fail closed: under a cap, a run without an estimate, with 0 for a billed provider,
   or on an account whose spend is unknown is refused (`COST_UNKNOWN`).
-- Finish is idempotent: the actual cost (or the estimate when the provider does not
-  report one) is charged once, in the same transaction that releases the slot. The
-  actual cost is charged even above the estimate, so spend can overrun the cap by that
+- Finish is idempotent: `max(estimate, reported cost)` is charged once, in the same
+  transaction that releases the slot (a negative or non-integer cost is `400`). The
+  reported cost is charged even above the estimate, so spend can overrun the cap by that
   difference; pick estimates as upper bounds.
-- Cancel, a provider failure before a result (unreachable, non-2xx) and lease expiry
-  release the reservation **without charging**. A managed command already sent to the
-  provider cannot be cancelled (it settles when it returns), and a 2xx answer that
-  cannot be read is charged the estimate.
-- Cancel (`agent-ws cancel ID` or the dashboard) frees the slot; a running ssh/colab
-  command sees it within ~2 s and is killed (`run` exits 130); a late result is rejected (`CANCELLED`).
-- Ctrl-C or SIGTERM during an ssh/colab `agent-ws run` stops the command's whole local
-  process group (TERM, then KILL after 2 s), cancels the task uncharged (10 s HTTP limit)
-  and exits 130; with `--json` stdout is the task plus `interrupted` and `note`. If the API
-  cannot be reached it says so: run `agent-ws cancel ID` later, or the 2 h lease expires
-  the task, uncharged.
+- A local-runner task is **started** (`POST /tasks/:id/start`, sets `started_at`) right
+  before the command is spawned, after every gate (Colab session, binary, ssh). Before
+  that, cancel, Ctrl-C, a failed gate and lease expiry release the reservation
+  **without charging**. After it, cancel (CLI, dashboard or owner), Ctrl-C and lease
+  expiry charge the estimate once, atomically. A managed provider failure before a result
+  (unreachable, non-2xx) is uncharged; a managed command already sent to the provider
+  cannot be cancelled (it settles when it returns), and a 2xx answer that cannot be read
+  is charged the estimate.
+- Cancel (`agent-ws cancel ID`, `agent-ws cancel --request-id ID` or the dashboard) frees
+  the slot; a running ssh/colab command sees it within ~2 s and is killed (`run` exits
+  130); a late result is rejected (`CANCELLED`).
+- Ctrl-C or SIGTERM during `agent-ws run` (also while `POST /tasks` is in flight) stops the
+  command's whole local process group (TERM, then KILL after 2 s), cancels the task (10 s
+  HTTP limit; uncharged if the command had not started) and exits 130; with `--json`
+  stdout is the task plus `interrupted` and `note`. If the API cannot be reached it says
+  so: run `agent-ws cancel ID` later, or the lease expires the task.
 
 ## CLI output
 

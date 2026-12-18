@@ -18,14 +18,19 @@ process.env.BOOTSTRAP_TOKEN = "ui-bootstrap";
 // it answers 401 so that account lands in `error`. Nothing is sent over the network.
 process.env.BOAT_KEY_UICHECK = "stub-value-not-a-key";
 const outbound: string[] = [];
-const stub = (async (u: string | URL) => (outbound.push(String(u)), Response.json({ ok: false, error: "unauthorized" }, { status: 401 }))) as typeof fetch;
+// Flipped late in the run to show a Reconnect that recovers (stub answers "ready").
+let boatOk = false;
+const stub = (async (u: string | URL) => {
+  outbound.push(String(u));
+  return boatOk ? Response.json({ sandbox: { state: "ready" } }) : Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+}) as typeof fetch;
 const server = await serve(0, ":memory:", stub);
 const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
 // ---- seed through the API ----
 let cookie = "";
 async function api(method: string, path: string, body?: unknown, key?: string) {
-  const headers: Record<string, string> = key ? { authorization: `Bearer ${key}` } : { cookie };
+  const headers: Record<string, string> = key ? { authorization: `Bearer ${key}` } : { cookie, origin: base };
   if (body !== undefined) headers["content-type"] = "application/json";
   const r = await fetch(`${base}/api/v1${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (r.headers.get("set-cookie")) cookie = r.headers.get("set-cookie")!.split(";")[0];
@@ -40,10 +45,16 @@ for (const n of ["vers-work", "vers-personal", "vers-lab"])
   await api("POST", "/accounts", { provider_id: "vers", name: n, secret_ref: `VERS_KEY_${n.split("-")[1].toUpperCase()}`, cost_cap_cents: 2500, config: n === "vers-lab" ? {} : { computer_id: `c_${n.split("-")[1]}` }, repo_allowlist: allow });
 await api("POST", "/accounts", { provider_id: "ssh", name: "buildbox-with-a-long-name", cost_cap_cents: 2000, config: { host: "buildbox.internal.example", workdir: "/srv/checkouts/web" }, repo_allowlist: ["github.com/acme/web"] });
 await api("POST", "/accounts", { provider_id: "colab", name: "colab-research", config: { session: "gpu-t4" }, repo_allowlist: allow });
-const dev = await api("POST", "/devices", { name: "work-laptop" });
+// Uncapped (spend unknown), then capped: spend stays unknown and runs are refused until the
+// owner sets a baseline (recovered through the Edit form in the mobile pass).
+const legacy = await api("POST", "/accounts", { provider_id: "ssh", name: "legacy-box", config: { host: "legacy.internal.example", workdir: "/srv/web" }, repo_allowlist: allow });
+assert.equal(legacy.spent_cents, null);
+assert.equal((await api("PATCH", `/accounts/${legacy.id}`, { cost_cap_cents: 500 })).spent_cents, null, "adding a cap never turns unknown into 0");
+const dev = await api("POST", "/devices", { name: "work-laptop", scopes: ["read", "run", "doctor"] });
 await api("POST", "/devices", { name: "ci-runner", scopes: ["read"] });
 const accounts = await api("GET", "/accounts");
 const byName = (n: string) => accounts.find((a: any) => a.name === n);
+for (const n of ["laptop", "buildbox-with-a-long-name", "colab-research"]) await api("PATCH", `/accounts/${byName(n).id}`, { runner_device_id: dev.device.id });
 await api("POST", `/accounts/${byName("laptop").id}/runner-check`, { ok: true, detail: "git repository at /Users/me/acme/web" }, dev.key);
 await api("POST", `/accounts/${byName("buildbox-with-a-long-name").id}/runner-check`, { ok: true, detail: "ssh buildbox.internal.example works and /srv/checkouts/web exists" }, dev.key);
 for (const a of accounts.filter((a: any) => a.provider_id === "vers")) await api("POST", `/accounts/${a.id}/verify`, {});
@@ -116,9 +127,19 @@ try {
       report.push(`${vp.name}/${name}: ok (no horizontal overflow)`);
     };
     await shot("login");
+    // F1: a wrong password says so (generically), keeps the email, clears only the password.
+    await evaluate(`(() => { const f = document.querySelector('#f'); f.email.value = ${JSON.stringify(OWNER.email)}; f.password.value = 'not the password'; f.requestSubmit(); })()`);
+    await waitFor(`!!document.querySelector('[data-login-error]')`);
+    assert.equal(await evaluate(`document.querySelector('[data-login-error]').innerText`), "Wrong email or password.");
+    assert.equal(await evaluate(`document.querySelector('[data-login-error]').getAttribute('role')`), "alert");
+    assert.equal(await evaluate(`document.querySelector('#f').email.value`), OWNER.email, "email kept");
+    assert.equal(await evaluate(`document.querySelector('#f').password.value`), "", "password cleared");
+    assert.equal(await evaluate(`document.activeElement?.name`), "password", "focus back in the password field");
+    await shot("login-error");
     // Sign in through the real form.
-    await evaluate(`(() => { const f = document.querySelector('#f'); f.email.value = ${JSON.stringify(OWNER.email)}; f.password.value = ${JSON.stringify(OWNER.password)}; f.requestSubmit(); })()`);
+    await evaluate(`(() => { const f = document.querySelector('#f'); f.password.value = ${JSON.stringify(OWNER.password)}; f.requestSubmit(); })()`);
     await waitFor(`!document.querySelector('#nav').hidden && !!document.querySelector('.provider')`);
+    report.push(`${vp.name}/login-error: ok (generic alert, email kept, password cleared and focused)`);
     for (const v of VIEWS) {
       await evaluate(`location.hash = '#${v}'`);
       await waitFor(`document.querySelector('#nav a.active')?.hash === '#${v}' && !!document.querySelector('main h1')`);
@@ -165,6 +186,55 @@ try {
     assert.equal(await evaluate(`${row("colab-research")}.querySelector('[data-cost]').innerText`), "unknown spent · $0.00 reserved · cap none", "uncapped paid spend is unknown, not $0");
     assert.equal(await evaluate(`${row("vers-work")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $0.00 reserved · cap $25.00");
     report.push(`${vp.name}/accounts: requirements, readiness (ready/needs_setup/disabled/error), reserved vs cap: ok`);
+    assert.match(await evaluate(`${row("laptop")}.innerText`), /runner device: work-laptop/);
+
+    // F3 + F5: Reconnect feedback survives the re-render, and focus returns to the button.
+    const boatId = await evaluate(`${row("boat-revoked")}.dataset.row`);
+    await evaluate(`document.querySelector('[data-focus-key="verify:${boatId}"]').click()`);
+    await waitFor(`[...document.querySelectorAll('#flash .flash')].some((f) => f.innerText.startsWith('boat-revoked: error'))`);
+    await sleep(400);
+    assert.ok(await evaluate(`[...document.querySelectorAll('#flash .flash')].some((f) => f.innerText.startsWith('boat-revoked: error') && f.getAttribute('role') === 'status')`), "the verify result is still shown after the view re-rendered");
+    assert.equal(await evaluate(`document.activeElement?.dataset.focusKey`), `verify:${boatId}`, "focus back on Reconnect");
+    // Disable/Enable: focus stays on the (relabelled) toggle.
+    const versId = await evaluate(`${row("vers-work")}.dataset.row`);
+    await evaluate(`document.querySelector('[data-focus-key="toggle:${versId}"]').click()`);
+    await waitFor(`${row("vers-work")}?.dataset.readiness === 'disabled'`);
+    await sleep(100);
+    assert.equal(await evaluate(`document.activeElement?.dataset.focusKey`), `toggle:${versId}`, "focus back on the toggle after Disable");
+    await evaluate(`document.querySelector('[data-focus-key="toggle:${versId}"]').click()`);
+    await waitFor(`${row("vers-work")}?.dataset.readiness !== 'disabled'`);
+    await sleep(100);
+    assert.equal(await evaluate(`document.activeElement?.dataset.focusKey`), `toggle:${versId}`, "focus back on the toggle after Enable");
+    report.push(`${vp.name}/accounts: verify feedback persists after re-render, focus restored after Verify and Disable/Enable: ok`);
+
+    // F2: a cap with unknown spend is flagged; the Edit form offers an explicit baseline.
+    assert.match(await evaluate(`${row("legacy-box")}.querySelector('[data-spend-unknown]')?.innerText ?? ''`), /every run is refused \(COST_UNKNOWN\)/);
+    if (vp.name === "mobile") {
+      const legacyId = await evaluate(`${row("legacy-box")}.dataset.row`);
+      await evaluate(`document.querySelector('[data-edit="${legacyId}"]').click()`);
+      await waitFor(`document.querySelector('#modal').open && !!document.querySelector('[data-spend-baseline]')`);
+      assert.match(await evaluate(`document.querySelector('[data-spend-baseline]').innerText`), /cap is set but spend is unknown/);
+      writeFileSync(join(OUT, `${vp.name}-spend-baseline.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+      // Without the confirmation nothing is saved.
+      await evaluate(`(() => { const f = document.querySelector('#acc'); f.spent_baseline.value = '120'; f.requestSubmit(); })()`);
+      await waitFor(`!!document.querySelector('#acc .err')`);
+      assert.match(await evaluate(`document.querySelector('#acc .err').innerText`), /Tick the confirmation/);
+      assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === legacyId).spent_cents, null, "unconfirmed: still unknown");
+      await evaluate(`(() => { const f = document.querySelector('#acc'); f.confirm_baseline.checked = true; f.requestSubmit(); })()`);
+      await waitFor(`!document.querySelector('#modal').open`);
+      await waitFor(`!!${row("legacy-box")} && !${row("legacy-box")}.querySelector('[data-spend-unknown]')`);
+      assert.match(await evaluate(`${row("legacy-box")}.querySelector('[data-cost]').innerText`), /^\$1\.20 spent/);
+      report.push(`${vp.name}/accounts: cap with unknown spend flagged; explicit confirmed baseline recovers it: ok`);
+      // F3, recovery: a Reconnect that succeeds also keeps its message after the re-render.
+      boatOk = true;
+      await evaluate(`document.querySelector('[data-focus-key="verify:${boatId}"]').click()`);
+      await waitFor(`${row("boat-revoked")}?.dataset.readiness === 'ready'`);
+      await sleep(400);
+      assert.ok(await evaluate(`[...document.querySelectorAll('#flash .flash.ok')].some((f) => f.innerText.startsWith('boat-revoked: ready'))`), "the recovery message stays visible");
+      assert.equal(await evaluate(`document.activeElement?.dataset.focusKey`), `verify:${boatId}`);
+      writeFileSync(join(OUT, `${vp.name}-reconnect-ok.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+      report.push(`${vp.name}/accounts: Reconnect recovery message persists, focus restored: ok`);
+    }
     // Honest money: unknown spend renders as "unknown", free provider as $0.00, reserved shown.
     await evaluate(`location.hash = '#usage'`);
     await waitFor(`document.querySelector('#nav a.active')?.hash === '#usage'`);
@@ -187,7 +257,31 @@ try {
     assert.ok(fits, `${vp.name}: key modal wider than the viewport`);
     await evaluate(`document.querySelector('#done').click()`);
     await waitFor(`!document.querySelector('#modal').open`);
-    report.push(`${vp.name}/device-key-modal: ok (fits viewport, key cleared on close)`);
+    await waitFor(`!!document.querySelector('[data-device="phone-${vp.name}"]')`);
+    assert.ok(await evaluate(`!document.querySelector('#modal #key') && !document.querySelector('#modal').innerHTML.includes('aws_')`), "Done: the key is gone from the DOM");
+    report.push(`${vp.name}/device-key-modal: ok (fits viewport, key cleared on Done, new device listed)`);
+
+    // F4: Escape also wipes the key from the DOM and lists the new device without a reload.
+    await evaluate(`(() => { const f = document.querySelector('#f'); f.name.value = 'esc-${vp.name}'; f.doctor.checked = true; f.requestSubmit(); })()`);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#key').value.startsWith('aws_')`);
+    const escKey = await evaluate(`document.querySelector('#key').value`);
+    await evaluate(`document.querySelector('#key').focus()`);
+    for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+    await waitFor(`!document.querySelector('#modal').open`);
+    await waitFor(`!!document.querySelector('[data-device="esc-${vp.name}"]')`);
+    assert.equal(await evaluate(`document.querySelector('#key')?.value ?? ''`), "", "no key value left after Escape");
+    assert.ok(!(await evaluate(`document.documentElement.outerHTML`)).includes(escKey), "no plaintext key anywhere in the DOM");
+    assert.match(await evaluate(`document.querySelector('[data-device="esc-${vp.name}"]').innerText`), /read, run, doctor/);
+    report.push(`${vp.name}/device-key-modal: Escape clears the key from the DOM and lists the device at once: ok`);
+
+    // F5: after Revoke the button is gone; focus lands on the view heading, not <body>.
+    await evaluate(`window.confirm = () => true`);
+    const escId = await evaluate(`document.querySelector('[data-device="esc-${vp.name}"]').dataset.row`);
+    await evaluate(`document.querySelector('[data-focus-key="revoke:${escId}"]').click()`);
+    await waitFor(`!!document.querySelector('[data-device="esc-${vp.name}"] .badge.revoked')`);
+    await sleep(100);
+    assert.equal(await evaluate(`document.activeElement?.tagName`), "H1", "focus on the Devices heading after Revoke");
+    report.push(`${vp.name}/devices: focus restored after Revoke: ok`);
     // Add-account modal.
     await evaluate(`location.hash = '#accounts'`);
     await waitFor(`!!document.querySelector('[data-add=ssh]')`);
