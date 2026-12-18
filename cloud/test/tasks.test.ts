@@ -38,6 +38,17 @@ test("unauthorized repo is rejected before anything is reserved", async () => {
   assert.equal(active(o), 0);
 });
 
+test("invalid input never leaks a reservation", async () => {
+  const o = await ownerApp();
+  const d = await o.device("laptop");
+  await readyLocal(o, d.key, { max_concurrency: 1 });
+  for (const bad of [{ workspace: "../escape" }, { workspace: "" }, { command: [] }, { repo: "not a repo" }]) {
+    assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq(bad) })).status, 400, JSON.stringify(bad));
+  }
+  assert.equal(active(o), 0);
+  assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq() })).status, 201);
+});
+
 test("concurrent reservations never exceed max_concurrency", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");

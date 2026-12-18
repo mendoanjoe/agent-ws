@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAX_FAILURES } from "../src/auth.ts";
+import { MAX_FAILURES, MAX_FAILURES_PER_EMAIL } from "../src/auth.ts";
 import { BOOT, OWNER, app, ownerApp, sessionCookie } from "./helpers.ts";
 
 test("bootstrap is off without BOOTSTRAP_TOKEN and needs the right token", async () => {
@@ -60,8 +60,21 @@ test("failed logins are rate limited, even for the right password afterwards", a
   assert.equal(r.body.code, "RATE_LIMITED");
   // The per-IP lock also stops guessing other emails from the same address.
   assert.equal((await o.call("POST", "/auth/login", { body: { email: "x@example.test", password: "whatever pw" } })).status, 429);
-  // Another IP with the right password is still blocked by the per-email lock.
-  assert.equal((await o.call("POST", "/auth/login", { body: OWNER, ip: "10.0.0.2" })).status, 429);
+  // The attacker's failures do not lock the owner out from another address.
+  assert.equal((await o.call("POST", "/auth/login", { body: OWNER, ip: "10.0.0.2" })).status, 200);
+});
+
+test("parallel guesses are all counted before any password check", async () => {
+  const o = await ownerApp();
+  const rs = await Promise.all(Array.from({ length: 12 }, () => o.call("POST", "/auth/login", { body: { ...OWNER, password: "wrong password!!" }, ip: "10.9.9.9" })));
+  assert.equal(rs.filter((r) => r.status === 401).length, MAX_FAILURES);
+  assert.equal(rs.filter((r) => r.status === 429).length, 12 - MAX_FAILURES);
+});
+
+test("per-email cap bounds guessing spread over many IPs", async () => {
+  const o = await ownerApp();
+  for (let i = 0; i < MAX_FAILURES_PER_EMAIL; i++) await o.call("POST", "/auth/login", { body: { ...OWNER, password: "wrong password!!" }, ip: `10.1.${i}.1` });
+  assert.equal((await o.call("POST", "/auth/login", { body: { ...OWNER, password: "wrong password!!" }, ip: "10.2.0.1" })).status, 429);
 });
 
 test("unknown email and wrong password give the same answer", async () => {

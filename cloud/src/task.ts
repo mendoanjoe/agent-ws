@@ -94,6 +94,8 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
     return !why;
   });
 
+  // Everything that can reject the input happens before a slot is taken.
+  const ws = await upsertWorkspace(c, repo, workspace, device_id);
   const task_id = newId("tsk");
   let chosen: Account | null = null;
   for (const a of eligible) {
@@ -110,12 +112,16 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   const a = chosen!;
   const adapter = adapterFor(a.provider_id);
   const runner = adapter.manifest.runner;
-  const ws = await upsertWorkspace(c, repo, workspace, device_id);
-  await c.env.DB.prepare(
-    "INSERT INTO tasks (id, device_id, account_id, provider_id, workspace_id, command, state, runner, created_at) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
-  )
-    .bind(task_id, device_id, a.id, a.provider_id, ws, JSON.stringify(command), runner, c.now)
-    .run();
+  try {
+    await c.env.DB.prepare(
+      "INSERT INTO tasks (id, device_id, account_id, provider_id, workspace_id, command, state, runner, created_at) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
+    )
+      .bind(task_id, device_id, a.id, a.provider_id, ws, JSON.stringify(command), runner, c.now)
+      .run();
+  } catch (e) {
+    await release(c, task_id);
+    throw e;
+  }
 
   if (runner === "managed") {
     await markRunning(c, task_id);
@@ -126,10 +132,12 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
       await finish(c, task, r.exit_code, r.output, r.cost_cents);
       await addCost(c, a, r.cost_cents);
     } catch (e) {
-      if (!(e instanceof ProviderDown)) throw e;
-      await finish(c, task, -1, "", null, e.message);
+      // Any failure ends the task and frees the slot; spend becomes unknown.
+      const down = e instanceof ProviderDown;
+      await finish(c, task, -1, "", null, down ? e.message : "internal error");
       await addCost(c, a, null);
-      fail(502, "PROVIDER_UNREACHABLE", `${e.message} (task ${task_id} failed, reservation released)`);
+      if (!down) throw e;
+      fail(502, "PROVIDER_UNREACHABLE", `${(e as Error).message} (task ${task_id} failed, reservation released)`);
     }
   }
   const out: TaskCreated = {

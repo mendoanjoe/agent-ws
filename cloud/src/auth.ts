@@ -5,6 +5,7 @@ import { type Ctx, body, fail, json, newId, str } from "./http.ts";
 const SESSION_COOKIE = "aws_session";
 const SESSION_MS = 7 * 24 * 3600_000;
 export const MAX_FAILURES = 5;
+export const MAX_FAILURES_PER_EMAIL = 50;
 const WINDOW_MS = 15 * 60_000;
 const SCOPES: Scope[] = ["read", "run"];
 
@@ -57,41 +58,43 @@ export async function bootstrap(c: Ctx): Promise<Response> {
   return startSession(c, id);
 }
 
-async function throttled(c: Ctx, key: string): Promise<boolean> {
-  const row = await c.env.DB.prepare("SELECT locked_until FROM login_attempts WHERE key = ?").bind(key).first<{ locked_until: number | null }>();
-  return !!row?.locked_until && row.locked_until > c.now;
-}
-
-async function recordFailure(c: Ctx, key: string): Promise<void> {
-  // Reset the window when it expired; lock once failures reach MAX_FAILURES.
-  await c.env.DB.prepare(
-    `INSERT INTO login_attempts (key, failures, window_start, locked_until) VALUES (?1, 1, ?2, NULL)
+/** Counts an attempt atomically (before the password check, so parallel guesses all count); returns the count in the window. */
+async function bump(c: Ctx, key: string): Promise<number> {
+  const r = await c.env.DB.prepare(
+    `INSERT INTO login_attempts (key, failures, window_start) VALUES (?1, 1, ?2)
      ON CONFLICT(key) DO UPDATE SET
        failures = CASE WHEN window_start < ?2 - ?3 THEN 1 ELSE failures + 1 END,
-       window_start = CASE WHEN window_start < ?2 - ?3 THEN ?2 ELSE window_start END,
-       locked_until = CASE WHEN (CASE WHEN window_start < ?2 - ?3 THEN 1 ELSE failures + 1 END) >= ?4 THEN ?2 + ?3 ELSE locked_until END`,
+       window_start = CASE WHEN window_start < ?2 - ?3 THEN ?2 ELSE window_start END
+     RETURNING failures`,
   )
-    .bind(key, c.now, WINDOW_MS, MAX_FAILURES)
-    .run();
+    .bind(key, c.now, WINDOW_MS)
+    .first<{ failures: number }>();
+  return r!.failures;
 }
 
 export async function login(c: Ctx): Promise<Response> {
   const b = await body(c.req);
   const email = str(b.email, "email").toLowerCase();
   const password = str(b.password, "password");
-  const keys = [`email:${email}`, `ip:${c.req.headers.get("cf-connecting-ip") ?? "local"}`];
-  for (const k of keys) if (await throttled(c, k)) fail(429, "RATE_LIMITED", "too many failed sign-ins; try again in 15 minutes");
+  // Per IP: MAX_FAILURES. Per email: a much higher cap, so one attacker cannot
+  // lock the owner out, yet guessing from many IPs stays bounded.
+  const ipKey = `ip:${c.req.headers.get("cf-connecting-ip") ?? "local"}`;
+  const emailKey = `email:${email}`;
+  if ((await bump(c, ipKey)) > MAX_FAILURES || (await bump(c, emailKey)) > MAX_FAILURES_PER_EMAIL) {
+    fail(429, "RATE_LIMITED", "too many failed sign-ins; try again in 15 minutes");
+  }
 
   const u = await c.env.DB.prepare("SELECT id, pw_hash, pw_salt, pw_iter FROM users WHERE email = ?")
     .bind(email)
     .first<{ id: string; pw_hash: string; pw_salt: string; pw_iter: number }>();
   // Hash even for unknown emails so timing does not reveal which exist.
   const hash = await pbkdf2(password, u?.pw_salt ?? "no-such-user", u?.pw_iter ?? PBKDF2_ITER);
-  if (!u || !safeEqual(hash, u.pw_hash)) {
-    for (const k of keys) await recordFailure(c, k);
-    fail(401, "UNAUTHORIZED", "wrong email or password");
-  }
-  await c.env.DB.prepare("DELETE FROM login_attempts WHERE key = ?").bind(keys[0]).run();
+  if (!u || !safeEqual(hash, u.pw_hash)) fail(401, "UNAUTHORIZED", "wrong email or password");
+  // Success: forget this email's failures and give back the attempt counted on the IP.
+  await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM login_attempts WHERE key = ?").bind(emailKey),
+    c.env.DB.prepare("UPDATE login_attempts SET failures = max(failures - 1, 0) WHERE key = ?").bind(ipKey),
+  ]);
   return startSession(c, u!.id);
 }
 

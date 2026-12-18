@@ -19,12 +19,11 @@ CREATE TABLE sessions (
   created_at INTEGER NOT NULL
 );
 
--- Failed logins per key ("email:<addr>" or "ip:<addr>").
+-- Sign-in attempts per key ("email:<addr>" or "ip:<addr>") in a 15-minute window.
 CREATE TABLE login_attempts (
   key TEXT PRIMARY KEY,
   failures INTEGER NOT NULL,
-  window_start INTEGER NOT NULL,
-  locked_until INTEGER
+  window_start INTEGER NOT NULL
 );
 
 CREATE TABLE devices (
