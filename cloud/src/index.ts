@@ -3,7 +3,7 @@ import { type Principal, authState, bootstrap, createDevice, listDevices, login,
 import { ApiErr, type Ctx, type Env, json } from "./http.ts";
 import { ADAPTERS } from "./providers/index.ts";
 import { listResources } from "./resource.ts";
-import { cancelTask, createTask, listTasks, postResult, usage } from "./task.ts";
+import { cancelTask, createTask, listTasks, postResult, readTask, usage } from "./task.ts";
 import { listWorkspaces } from "./workspace.ts";
 
 type Handler = (c: Ctx, id: string, p: Principal) => Promise<Response>;
@@ -28,6 +28,7 @@ const ROUTES: [string, string, "any" | "read" | "run" | "owner" | null, Handler]
   ["POST", "/devices/:id/revoke", "owner", (c, id, p) => revokeDevice(c, p, id)],
   ["GET", "/tasks", "read", (c, _, p) => listTasks(c, p)],
   ["POST", "/tasks", "run", (c, _, p) => createTask(c, p)],
+  ["GET", "/tasks/:id", "read", (c, id, p) => readTask(c, p, id)],
   ["POST", "/tasks/:id/result", "run", (c, id, p) => postResult(c, p, id)],
   ["POST", "/tasks/:id/cancel", "run", (c, id, p) => cancelTask(c, p, id)],
   ["GET", "/resources", "owner", (c) => listResources(c)],

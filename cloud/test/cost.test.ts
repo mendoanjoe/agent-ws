@@ -88,9 +88,10 @@ test("lease expiry releases the bound without charging", async () => {
 });
 
 test("managed: success charges the bound when cost is unknown; provider failure charges nothing", async () => {
-  let fail = false;
-  const o = await ownerApp({ FS_KEY: "fs-secret-value" }, async () => {
-    if (fail) throw new TypeError("fetch failed");
+  let fail: false | "down" | "garbled" = false;
+  const o = await ownerApp({ FS_KEY: "fs-secret-value" }, async (u) => {
+    if (fail === "down") throw new TypeError("fetch failed");
+    if (fail === "garbled" && String(u).endsWith("/exec-await")) return new Response("<html>gateway", { status: 200 });
     return Response.json({ state: "running", statusCode: 0, stdout: "ok\n", stderr: "" });
   });
   const d = await o.device("laptop");
@@ -100,10 +101,37 @@ test("managed: success charges the bound when cost is unknown; provider failure 
   const spent = async () => (await o.as("GET", "/accounts")).body.find((a: any) => a.id === acc.id);
   assert.equal((await go()).body.task.state, "succeeded");
   assert.deepEqual([(await spent()).spent_cents, (await spent()).reserved_cents], [20, 0]);
-  fail = true;
+  fail = "down";
   assert.equal((await go()).body.code, "PROVIDER_UNREACHABLE");
   assert.deepEqual([(await spent()).spent_cents, (await spent()).reserved_cents], [20, 0]);
+  // Accepted (2xx) but unreadable: the command may have run, so the bound is charged.
+  fail = "garbled";
+  const g = await go();
+  assert.equal(g.body.task.state, "failed");
+  assert.match(g.body.task.error, /may have run/);
+  assert.deepEqual([(await spent()).spent_cents, (await spent()).reserved_cents], [40, 0]);
   fail = false;
-  assert.equal((await go()).status, 201);
   assert.equal((await go()).body.code, "COST_CAP_REACHED", "40 spent + 20 > 50");
+});
+
+test("a managed command running at the provider cannot be cancelled out of its reservation", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const o = await ownerApp({ FS_KEY: "fs-secret-value" }, async (u) => {
+    if (String(u).endsWith("/exec-await")) await gate;
+    return Response.json({ state: "running", statusCode: 0, stdout: "", stderr: "" });
+  });
+  const d = await o.device("laptop");
+  const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FS_KEY", config: { vm_id: "vm1" }, cost_cap_cents: 50, repo_allowlist: ["github.com/acme/*"] });
+  await o.as("POST", `/accounts/${acc.id}/verify`, {});
+  const pending = o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true, estimated_cost_cents: 20 }) });
+  await new Promise((r) => setTimeout(r, 20));
+  const id = (await o.as("GET", "/tasks")).body[0].id;
+  const c = await o.call("POST", `/tasks/${id}/cancel`, { key: d.key, body: {} });
+  assert.equal(c.status, 409);
+  assert.match(c.body.error, /managed command is running/);
+  release();
+  assert.equal((await pending).body.task.state, "succeeded");
+  assert.equal((await o.as("GET", "/accounts")).body.find((a: any) => a.id === acc.id).spent_cents, 20);
+  assert.equal((await o.call("GET", `/tasks/${id}`, { key: d.key })).body.state, "succeeded", "GET /tasks/:id reads one task");
 });

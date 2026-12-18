@@ -127,11 +127,14 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
         charge: true,
       });
     } catch (e) {
-      // Failure before a result: free the slot and the estimate, charge nothing.
+      // ProviderDown = unreachable or refused (non-2xx): nothing ran, charge nothing.
+      // Anything else came after the provider accepted the command (e.g. an unreadable
+      // 2xx body), so it may have run and cost money: charge the reserved estimate.
       const down = e instanceof ProviderDown;
-      await settle(c, task_id, { state: "failed", exit_code: -1, output: "", cost: null, error: down ? e.message : "internal error", charge: false });
-      if (!down) throw e;
-      fail(502, "PROVIDER_UNREACHABLE", `${(e as Error).message} (task ${task_id} failed, reservation released)`);
+      const error = down ? e.message : "unreadable provider response; the command may have run, charged the estimate";
+      await settle(c, task_id, { state: "failed", exit_code: -1, output: "", cost: null, error, charge: !down });
+      if (down) fail(502, "PROVIDER_UNREACHABLE", `${e.message} (task ${task_id} failed, reservation released)`);
+      if (!(e instanceof SyntaxError)) throw e;
     }
   }
   const out: TaskCreated = {
@@ -166,8 +169,19 @@ export async function postResult(c: Ctx, p: Principal, id: string): Promise<Resp
 export async function cancelTask(c: Ctx, p: Principal, id: string): Promise<Response> {
   const t = await getTask(c, id);
   ownTask(p, t);
+  // A managed command already sent to the provider keeps running (and costing) there;
+  // releasing it here would free its cost reservation early. It settles when exec returns.
+  if (t.runner === "managed" && t.state === "running") fail(409, "CONFLICT", "a managed command is running at the provider; it settles when it returns or times out");
   if (!(await cancel(c, id))) fail(409, "CONFLICT", `task is already ${t.state}`);
   return json(await getTask(c, id));
+}
+
+/** One task; a running CLI polls this to stop its command when the task is cancelled. */
+export async function readTask(c: Ctx, p: Principal, id: string): Promise<Response> {
+  await sweepExpired(c);
+  const t = await getTask(c, id);
+  ownTask(p, t);
+  return json(t);
 }
 
 export async function listTasks(c: Ctx, p: Principal): Promise<Response> {
