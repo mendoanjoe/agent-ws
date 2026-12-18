@@ -52,7 +52,9 @@ test("accounts: priority order, enable/disable, limits, allowlist; raw secrets r
   const o = await ownerApp();
   const a = await o.account({ provider_id: "vers", name: "vers-work", secret_ref: "VERS_KEY_WORK", max_concurrency: 2, daily_job_limit: 10, cost_cap_cents: 500, repo_allowlist: ["github.com/acme/*"] });
   assert.equal(a.status, "unverified");
-  assert.equal(a.spent_cents, null, "paid spend starts unknown, not 0");
+  assert.equal(a.spent_cents, 0, "a capped account tracks spend from 0");
+  const uncapped = await o.account({ provider_id: "vers", name: "vers-free-form", secret_ref: "VERS_KEY_X" });
+  assert.equal(uncapped.spent_cents, null, "uncapped paid spend starts unknown, not 0");
   const local = await o.account({ provider_id: "local", name: "mine" });
   assert.equal(local.spent_cents, 0, "free provider spend is known to be 0");
 

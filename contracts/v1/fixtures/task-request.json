@@ -1,1 +1,10 @@
-{ "repo": "github.com/acme/web", "workspace": "fix-login", "command": ["npm", "test"], "provider": "local" }
+{
+  "repo": "github.com/acme/web",
+  "workspace": "fix-login",
+  "command": [
+    "npm",
+    "test"
+  ],
+  "provider": "local",
+  "estimated_cost_cents": null
+}

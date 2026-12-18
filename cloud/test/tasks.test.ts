@@ -98,14 +98,17 @@ test("daily job limit and cost cap", async () => {
   assert.equal(third.body.code, "NO_CAPACITY");
   assert.match(third.body.error, /daily job limit 2/);
 
-  // SSH cost is unknown: a cap cannot be enforced, so it refuses rather than guess.
+  // SSH cost is unknown: under a cap, a task without a cost bound is refused (fail closed).
   const ssh = await readyLocal(o, d.key, { cost_cap_cents: 100, config: { host: "h", workdir: "/w" } }, "ssh");
-  assert.equal(ssh.spent_cents, null);
+  assert.equal(ssh.spent_cents, 0);
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ provider: "ssh" }) });
   assert.equal(r.body.code, "COST_UNKNOWN");
-  // A known spend at the cap blocks too.
-  o.DB.db.prepare("UPDATE accounts SET spent_cents = 100 WHERE id = ?").run(ssh.id);
-  assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq({ provider: "ssh" }) })).body.code, "COST_CAP_REACHED");
+  // Unknown spend under a cap refuses too.
+  await o.as("PATCH", `/accounts/${ssh.id}`, { spent_cents: null });
+  assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq({ provider: "ssh", estimated_cost_cents: 1 }) })).body.code, "COST_UNKNOWN");
+  // A known spend at the cap blocks.
+  await o.as("PATCH", `/accounts/${ssh.id}`, { spent_cents: 100 });
+  assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq({ provider: "ssh", estimated_cost_cents: 1 }) })).body.code, "COST_CAP_REACHED");
   assert.equal(acc.spent_cents, 0);
 });
 
@@ -145,11 +148,14 @@ test("expired leases do not block new reservations", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
   await readyLocal(o, d.key, { max_concurrency: 1 });
-  await o.call("POST", "/tasks", { key: d.key, body: runReq() });
+  const old = await o.call("POST", "/tasks", { key: d.key, body: runReq() });
   o.DB.db.prepare("UPDATE resources SET lease_expires_at = 0").run();
   assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq({ workspace: "t2" }) })).status, 201);
-  const res = (await o.as("GET", "/resources")).body;
-  assert.equal(res.filter((r: any) => r.expired).length, 1);
+  // The abandoned task was failed by the sweep; its late result is refused.
+  const late = await o.call("POST", `/tasks/${old.body.task.id}/result`, { key: d.key, body: { exit_code: 0, output_tail: "" } });
+  assert.equal(late.status, 409);
+  assert.match(late.body.error, /lease expired/);
+  assert.equal(active(o), 1);
 });
 
 test("unsupported and unverified accounts are never picked", async () => {

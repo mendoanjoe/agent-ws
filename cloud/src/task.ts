@@ -1,9 +1,9 @@
 import type { Account, ErrorCode, Task, TaskCreated } from "../../contracts/v1/api.ts";
 import { accountCtx, adapterFor, listAccounts } from "./account.ts";
 import type { Principal } from "./auth.ts";
-import { type Ctx, body, fail, int, json, newId, str, strList } from "./http.ts";
+import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
 import { ProviderDown } from "./providers/adapter.ts";
-import { fullReason, markRunning, release, reserve } from "./resource.ts";
+import { cancel, fullReason, markRunning, reserve, settle, sweepExpired } from "./resource.ts";
 import { normalizeRepo, repoAllowed, upsertWorkspace } from "./workspace.ts";
 
 const OUTPUT_MAX = 64 * 1024;
@@ -24,6 +24,7 @@ const toTask = (r: Record<string, unknown>): Task => ({
   exit_code: (r.exit_code as number) ?? null,
   output_tail: r.output_tail as string,
   error: (r.error as string) ?? null,
+  estimated_cost_cents: (r.estimated_cost_cents as number) ?? null,
   cost_cents: (r.cost_cents as number) ?? null,
   created_at: r.created_at as number,
   finished_at: (r.finished_at as number) ?? null,
@@ -34,38 +35,27 @@ async function getTask(c: Ctx, id: string): Promise<Task> {
   return r ? toTask(r) : fail(404, "NOT_FOUND", "no task with that id");
 }
 
-/** Why an account cannot take this task, or null when it can. Order matters: cheapest checks first. */
-function blocker(a: Account, repo: string, allowPaid: boolean): [ErrorCode, string] | null {
+/** Free providers cost a known 0; otherwise the caller's bound (null = unknown). */
+const estimateFor = (a: Account, est: number | null) => (adapterFor(a.provider_id).manifest.cost_model === "free" ? 0 : est);
+
+/** Why an account cannot take this task, or null. Limits are checked again atomically in `reserve`. */
+function blocker(a: Account, repo: string, allowPaid: boolean, est: number | null): [ErrorCode, string] | null {
   const m = adapterFor(a.provider_id).manifest;
   if (!repoAllowed(a.repo_allowlist, repo)) return ["REPO_NOT_ALLOWED", "repo not in allowlist"];
   if (!m.capabilities.exec) return ["UNSUPPORTED", `${m.name} cannot run commands yet`];
   if (a.status !== "ready") return ["FORBIDDEN", `not ready (${a.status}): ${a.status_detail}`];
   // Never fall back to a paid account on our own, even if it was named.
   if (m.paid && !allowPaid) return ["PAID_NOT_ALLOWED", "paid provider; pass allow_paid (agent-ws run --allow-paid)"];
-  if (a.cost_cap_cents != null && a.spent_cents == null) return ["COST_UNKNOWN", "cost cap set but spend is unknown, so it cannot be enforced"];
-  if (a.cost_cap_cents != null && a.spent_cents! >= a.cost_cap_cents) return ["COST_CAP_REACHED", `spent ${a.spent_cents} of ${a.cost_cap_cents} cents`];
+  // Fail closed: a cap cannot hold if spend or the task's cost bound is unknown.
+  if (a.cost_cap_cents != null && a.spent_cents == null) return ["COST_UNKNOWN", "cost cap set but spend is unknown; reset spent_cents"];
+  if (a.cost_cap_cents != null && estimateFor(a, est) == null) return ["COST_UNKNOWN", "cost cap set: pass estimated_cost_cents (agent-ws run --estimated-cost-cents N)"];
   return null;
 }
 
 const STATUS: Partial<Record<ErrorCode, number>> = { REPO_NOT_ALLOWED: 403, PAID_NOT_ALLOWED: 403, FORBIDDEN: 409, UNSUPPORTED: 409 };
 
-async function addCost(c: Ctx, a: Account, cost: number | null): Promise<void> {
-  if (adapterFor(a.provider_id).manifest.cost_model === "free") return;
-  // NULL + n stays NULL: once spend is unknown it stays unknown until reset.
-  const sql = cost == null ? "UPDATE accounts SET spent_cents = NULL WHERE id = ?" : "UPDATE accounts SET spent_cents = spent_cents + ? WHERE id = ?";
-  await c.env.DB.prepare(sql).bind(...(cost == null ? [a.id] : [cost, a.id])).run();
-}
-
-async function finish(c: Ctx, task: Task, exit_code: number, output: string, cost: number | null, error: string | null = null): Promise<boolean> {
-  const state = error == null && exit_code === 0 ? "succeeded" : "failed";
-  const r = await c.env.DB.prepare(
-    "UPDATE tasks SET state = ?, exit_code = ?, output_tail = ?, cost_cents = ?, error = ?, finished_at = ? WHERE id = ? AND state IN ('reserved', 'running')",
-  )
-    .bind(state, exit_code, tail(output), cost, error, c.now, task.id)
-    .run();
-  await release(c, task.id);
-  return r.meta.changes === 1;
-}
+/** Charges only for metered/unknown providers; a free one records 0. */
+const chargeFor = (provider_id: string, cost: number | null) => (adapterFor(provider_id).manifest.cost_model === "free" ? 0 : cost);
 
 export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   if (p.kind !== "device") fail(403, "FORBIDDEN", "tasks are started from a device (agent-ws run)");
@@ -75,7 +65,9 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   const workspace = str(b.workspace, "workspace", 80);
   const command = strList(b.command, "command");
   if (!command.length) fail(400, "INVALID_INPUT", "command must not be empty");
+  const est = optInt(b.estimated_cost_cents, "estimated_cost_cents");
   const allowPaid = b.allow_paid === true;
+  await sweepExpired(c);
 
   let accounts = (await listAccounts(c)).filter((a) => a.enabled);
   if (b.provider != null) accounts = accounts.filter((a) => a.provider_id === b.provider);
@@ -84,13 +76,14 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   if (!accounts.some((a) => repoAllowed(a.repo_allowlist, repo))) fail(403, "REPO_NOT_ALLOWED", `no enabled account allows repo ${repo}`);
 
   const reasons: string[] = [];
-  let firstCode: ErrorCode | null = null;
+  let code: ErrorCode | null = null;
+  const note = ([k, msg]: [ErrorCode, string], a: Account) => {
+    code ??= k;
+    reasons.push(`${a.provider_id}/${a.name}: ${msg}`);
+  };
   const eligible = accounts.filter((a) => {
-    const why = blocker(a, repo, allowPaid);
-    if (why) {
-      firstCode ??= why[0];
-      reasons.push(`${a.provider_id}/${a.name}: ${why[1]}`);
-    }
+    const why = blocker(a, repo, allowPaid, est);
+    if (why) note(why, a);
     return !why;
   });
 
@@ -98,44 +91,43 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   const ws = await upsertWorkspace(c, repo, workspace, device_id);
   const task_id = newId("tsk");
   let chosen: Account | null = null;
+  if (eligible.length) code = null; // a reservation failure explains more than a skipped account
   for (const a of eligible) {
-    if (await reserve(c, a.id, task_id)) {
+    const e = estimateFor(a, est);
+    const runner = adapterFor(a.provider_id).manifest.runner;
+    const insertTask = c.env.DB.prepare(
+      `INSERT INTO tasks (id, device_id, account_id, provider_id, workspace_id, command, state, runner, estimated_cost_cents, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ? WHERE EXISTS (SELECT 1 FROM resources WHERE task_id = ?)`,
+    ).bind(task_id, device_id, a.id, a.provider_id, ws, JSON.stringify(command), runner, e, c.now, task_id);
+    if (await reserve(c, a.id, task_id, e, insertTask)) {
       chosen = a;
       break;
     }
-    reasons.push(`${a.provider_id}/${a.name}: ${await fullReason(c, a.id)}`);
+    note(await fullReason(c, a.id, e), a);
   }
   if (!chosen) {
-    const code: ErrorCode = eligible.length ? "NO_CAPACITY" : (firstCode ?? "NO_CAPACITY");
-    fail(STATUS[code] ?? 409, code, `no account can take this task: ${reasons.join("; ")}`);
+    const k: ErrorCode = code ?? "NO_CAPACITY";
+    fail(STATUS[k] ?? 409, k, `no account can take this task: ${reasons.join("; ")}`);
   }
   const a = chosen!;
   const adapter = adapterFor(a.provider_id);
-  const runner = adapter.manifest.runner;
-  try {
-    await c.env.DB.prepare(
-      "INSERT INTO tasks (id, device_id, account_id, provider_id, workspace_id, command, state, runner, created_at) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
-    )
-      .bind(task_id, device_id, a.id, a.provider_id, ws, JSON.stringify(command), runner, c.now)
-      .run();
-  } catch (e) {
-    await release(c, task_id);
-    throw e;
-  }
 
-  if (runner === "managed") {
+  if (adapter.manifest.runner === "managed") {
     await markRunning(c, task_id);
-    await c.env.DB.prepare("UPDATE tasks SET state = 'running' WHERE id = ?").bind(task_id).run();
-    const task = await getTask(c, task_id);
     try {
       const r = await adapter.exec!(accountCtx(c, a), command);
-      await finish(c, task, r.exit_code, r.output, r.cost_cents);
-      await addCost(c, a, r.cost_cents);
+      await settle(c, task_id, {
+        state: r.exit_code === 0 ? "succeeded" : "failed",
+        exit_code: r.exit_code,
+        output: tail(r.output),
+        cost: r.cost_cents,
+        error: r.error ?? null,
+        charge: true,
+      });
     } catch (e) {
-      // Any failure ends the task and frees the slot; spend becomes unknown.
+      // Failure before a result: free the slot and the estimate, charge nothing.
       const down = e instanceof ProviderDown;
-      await finish(c, task, -1, "", null, down ? e.message : "internal error");
-      await addCost(c, a, null);
+      await settle(c, task_id, { state: "failed", exit_code: -1, output: "", cost: null, error: down ? e.message : "internal error", charge: false });
       if (!down) throw e;
       fail(502, "PROVIDER_UNREACHABLE", `${(e as Error).message} (task ${task_id} failed, reservation released)`);
     }
@@ -152,29 +144,27 @@ function ownTask(p: Principal, t: Task): void {
   if (p.kind === "device" && t.device_id !== p.device.id) fail(404, "NOT_FOUND", "no task with that id");
 }
 
-/** The local runner reports how its command ended. */
+/** The local runner reports how its command ended. Idempotent: a second report changes nothing. */
 export async function postResult(c: Ctx, p: Principal, id: string): Promise<Response> {
   const t = await getTask(c, id);
   ownTask(p, t);
   if (t.runner !== "local") fail(400, "INVALID_INPUT", "only local-runner tasks report results");
   const b = await body(c.req);
   const exit = int(b.exit_code, "exit_code", -1, 255);
-  const output = typeof b.output_tail === "string" ? b.output_tail : "";
-  const cost = b.cost_cents == null ? null : int(b.cost_cents, "cost_cents");
-  if (!(await finish(c, t, exit, output, cost))) {
+  const output = typeof b.output_tail === "string" ? tail(b.output_tail) : "";
+  const cost = chargeFor(t.provider_id, b.cost_cents == null ? null : int(b.cost_cents, "cost_cents"));
+  const ok = await settle(c, id, { state: exit === 0 ? "succeeded" : "failed", exit_code: exit, output, cost, error: null, charge: true });
+  if (!ok) {
     const now = await getTask(c, id);
-    fail(409, now.state === "cancelled" ? "CANCELLED" : "CONFLICT", `task is already ${now.state}`);
+    fail(409, now.state === "cancelled" ? "CANCELLED" : "CONFLICT", `task is already ${now.state}${now.error ? ` (${now.error})` : ""}`);
   }
-  await addCost(c, { id: t.account_id, provider_id: t.provider_id } as Account, cost);
   return json(await getTask(c, id));
 }
 
 export async function cancelTask(c: Ctx, p: Principal, id: string): Promise<Response> {
   const t = await getTask(c, id);
   ownTask(p, t);
-  const r = await c.env.DB.prepare("UPDATE tasks SET state = 'cancelled', finished_at = ? WHERE id = ? AND state IN ('reserved', 'running')").bind(c.now, id).run();
-  if (r.meta.changes !== 1) fail(409, "CONFLICT", `task is already ${t.state}`);
-  await release(c, id);
+  if (!(await cancel(c, id))) fail(409, "CONFLICT", `task is already ${t.state}`);
   return json(await getTask(c, id));
 }
 
@@ -188,8 +178,9 @@ export async function listTasks(c: Ctx, p: Principal): Promise<Response> {
 export async function usage(c: Ctx): Promise<Response> {
   const { results } = await c.env.DB.prepare(
     `SELECT a.id AS account_id, a.provider_id, a.name, a.spent_cents, a.cost_cap_cents,
-            (SELECT count(*) FROM resources r WHERE r.account_id = a.id AND r.created_at > ?) AS jobs_24h,
-            (SELECT count(*) FROM resources r WHERE r.account_id = a.id AND r.state != 'released' AND r.lease_expires_at > ?) AS active
+            (SELECT count(*) FROM resources r WHERE r.account_id = a.id AND r.created_at > ?1) AS jobs_24h,
+            (SELECT count(*) FROM resources r WHERE r.account_id = a.id AND r.state != 'released' AND r.lease_expires_at > ?2) AS active,
+            (SELECT COALESCE(SUM(r.reserved_cents), 0) FROM resources r WHERE r.account_id = a.id AND r.state != 'released' AND r.lease_expires_at > ?2) AS reserved_cents
        FROM accounts a ORDER BY a.provider_id, a.priority`,
   )
     .bind(c.now - 24 * 3600_000, c.now)

@@ -1,6 +1,24 @@
 {
-  "id": "acc_01example", "provider_id": "vers", "name": "vers-work", "priority": 10, "enabled": true,
-  "status": "needs_setup", "status_detail": "secret VERS_KEY_WORK is not set on the Worker: sv set VERS_KEY_WORK -e production, then sv push cf -e production",
-  "secret_ref": "VERS_KEY_WORK", "config": {}, "max_concurrency": 2, "daily_job_limit": 50, "cost_cap_cents": 2000,
-  "spent_cents": null, "balance_cents": null, "repo_allowlist": ["github.com/acme/*"], "verified_at": null, "created_at": 1765000000000
+  "id": "acc_01example",
+  "provider_id": "vers",
+  "name": "vers-work",
+  "priority": 10,
+  "enabled": true,
+  "status": "needs_setup",
+  "status_detail": "secret VERS_KEY_WORK is not set on the Worker: sv set VERS_KEY_WORK -e production, then sv push cf -e production",
+  "secret_ref": "VERS_KEY_WORK",
+  "config": {
+    "computer_id": "vm_EXAMPLE"
+  },
+  "max_concurrency": 2,
+  "daily_job_limit": 50,
+  "cost_cap_cents": 2000,
+  "spent_cents": 0,
+  "balance_cents": null,
+  "repo_allowlist": [
+    "github.com/acme/*"
+  ],
+  "verified_at": null,
+  "created_at": 1765000000000,
+  "reserved_cents": 0
 }

@@ -24,6 +24,7 @@ export function toAccount(r: Record<string, unknown>): Account {
     daily_job_limit: (r.daily_job_limit as number) ?? null,
     cost_cap_cents: (r.cost_cap_cents as number) ?? null,
     spent_cents: (r.spent_cents as number) ?? null,
+    reserved_cents: (r.reserved_cents as number) ?? 0,
     balance_cents: (r.balance_cents as number) ?? null,
     repo_allowlist: JSON.parse(r.repo_allowlist as string),
     verified_at: (r.verified_at as number) ?? null,
@@ -39,13 +40,17 @@ export function accountCtx(c: Ctx, a: Account): AccountCtx {
   return { id: a.id, name: a.name, config: a.config, secret_ref: a.secret_ref, secret: typeof v === "string" && v ? v : null, fetch: c.fetch };
 }
 
+// Cost bounds held by in-flight tasks; counts against the cap like spend.
+const SELECT_ACCOUNT = `SELECT a.*, (SELECT COALESCE(SUM(r.reserved_cents), 0) FROM resources r
+  WHERE r.account_id = a.id AND r.state != 'released' AND r.lease_expires_at > ?1) AS reserved_cents FROM accounts a`;
+
 export async function getAccount(c: Ctx, id: string): Promise<Account> {
-  const r = await c.env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(id).first();
+  const r = await c.env.DB.prepare(`${SELECT_ACCOUNT} WHERE a.id = ?2`).bind(c.now, id).first();
   return r ? toAccount(r) : fail(404, "NOT_FOUND", "no account with that id");
 }
 
 export async function listAccounts(c: Ctx): Promise<Account[]> {
-  const { results } = await c.env.DB.prepare("SELECT * FROM accounts ORDER BY provider_id, priority, name").all();
+  const { results } = await c.env.DB.prepare(`${SELECT_ACCOUNT} ORDER BY a.provider_id, a.priority, a.name`).bind(c.now).all();
   return results.map(toAccount);
 }
 
@@ -76,6 +81,8 @@ function fields(b: Record<string, unknown>, adapter: Adapter): Record<string, un
   if ("max_concurrency" in b) f.max_concurrency = int(b.max_concurrency, "max_concurrency", 1, 100);
   if ("daily_job_limit" in b) f.daily_job_limit = optInt(b.daily_job_limit, "daily_job_limit", 1);
   if ("cost_cap_cents" in b) f.cost_cap_cents = optInt(b.cost_cap_cents, "cost_cap_cents", 0);
+  // Owner sets or resets the tracked spend (e.g. a new billing period); null = unknown.
+  if ("spent_cents" in b) f.spent_cents = optInt(b.spent_cents, "spent_cents", 0);
   if ("repo_allowlist" in b) {
     const list = strList(b.repo_allowlist, "repo_allowlist");
     for (const p of list) if (!validPattern(p)) fail(400, "INVALID_INPUT", `repo pattern ${p} must look like github.com/owner/repo or github.com/owner/*`);
@@ -90,10 +97,11 @@ export async function createAccount(c: Ctx): Promise<Response> {
   const f = fields(b, adapter);
   if (!f.name) fail(400, "INVALID_INPUT", "name is required");
   const id = newId("acc");
-  // Free, cost-known providers start with a known spend of 0; others start unknown.
-  const spent = adapter.manifest.cost_model === "free" ? 0 : null;
-  const cols = ["id", "provider_id", "created_at", "spent_cents", ...Object.keys(f)];
-  const vals = [id, adapter.manifest.id, c.now, spent, ...Object.values(f)];
+  // Spend is what agent-ws charged since tracking began: a known 0 for free
+  // providers and for capped accounts (a cap needs a known spend); else unknown.
+  if (!("spent_cents" in f)) f.spent_cents = adapter.manifest.cost_model === "free" || f.cost_cap_cents != null ? 0 : null;
+  const cols = ["id", "provider_id", "created_at", ...Object.keys(f)];
+  const vals = [id, adapter.manifest.id, c.now, ...Object.values(f)];
   try {
     await c.env.DB.prepare(`INSERT INTO accounts (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).bind(...vals).run();
   } catch (e) {

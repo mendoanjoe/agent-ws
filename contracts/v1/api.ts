@@ -75,8 +75,11 @@ export interface Account {
   max_concurrency: number;
   daily_job_limit: number | null;
   cost_cap_cents: number | null;
-  /** null means unknown, which is not 0. */
+  /** Charged by agent-ws since tracking began. null means unknown, which is not 0. */
   spent_cents: number | null;
+  /** Cost bounds held by in-flight tasks. A task reserves only if
+   *  spent + reserved + its estimate <= cost_cap_cents (one atomic insert). */
+  reserved_cents: number;
   balance_cents: number | null;
   repo_allowlist: string[];
   verified_at: number | null;
@@ -94,6 +97,7 @@ export type AccountInput = Partial<
     | "max_concurrency"
     | "daily_job_limit"
     | "cost_cap_cents"
+    | "spent_cents"
     | "repo_allowlist"
   >
 > & { provider_id?: string };
@@ -130,6 +134,10 @@ export interface TaskRequest {
   account?: string;
   /** Paid accounts are never picked without this, even when named. */
   allow_paid?: boolean;
+  /** Upper bound of the task's cost. Required by accounts with a cost cap
+   *  (fail closed: COST_UNKNOWN without it). Reserved until the task ends; if
+   *  the provider reports no actual cost, this bound is what gets charged. */
+  estimated_cost_cents?: number | null;
 }
 
 export interface Task {
@@ -145,6 +153,8 @@ export interface Task {
   exit_code: number | null;
   output_tail: string;
   error: string | null;
+  estimated_cost_cents: number | null;
+  /** Actual cost reported by the provider or runner; null = unknown. */
   cost_cents: number | null;
   created_at: number;
   finished_at: number | null;
@@ -188,5 +198,6 @@ export interface UsageRow {
   jobs_24h: number;
   active: number;
   spent_cents: number | null;
+  reserved_cents: number;
   cost_cap_cents: number | null;
 }

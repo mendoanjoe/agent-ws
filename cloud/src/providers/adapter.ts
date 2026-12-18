@@ -22,6 +22,8 @@ export interface ExecResult {
   output: string;
   /** null = unknown, which is not 0. */
   cost_cents: number | null;
+  /** Set when the command did not finish normally (timeout, OOM, signal). */
+  error?: string | null;
 }
 
 export interface Adapter {

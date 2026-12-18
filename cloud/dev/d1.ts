@@ -5,6 +5,8 @@ import type { D1, D1Result, D1Stmt } from "../src/http.ts";
 
 const MIGRATIONS = new URL("../migrations/", import.meta.url);
 
+type Stmt = D1Stmt & { runSync(): D1Result };
+
 export function openD1(file = ":memory:"): D1 & { db: DatabaseSync } {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA foreign_keys = ON");
@@ -14,24 +16,33 @@ export function openD1(file = ":memory:"): D1 & { db: DatabaseSync } {
     db.exec(readFileSync(new URL(f, MIGRATIONS), "utf8"));
     db.prepare("INSERT INTO d1_migrations (name) VALUES (?)").run(f);
   }
-  const stmt = (sql: string, args: unknown[] = []): D1Stmt => {
-    const run = () => db.prepare(sql);
+  const stmt = (sql: string, args: unknown[] = []): Stmt => {
+    const prep = () => db.prepare(sql);
     const vals = args.map((v) => (typeof v === "boolean" ? Number(v) : v === undefined ? null : v)) as never[];
+    const runSync = (): D1Result => {
+      // RETURNING rows come back as results, as on D1.
+      if (/\breturning\b/i.test(sql)) {
+        const rows = prep().all(...vals) as Record<string, unknown>[];
+        return { results: rows, meta: { changes: rows.length } };
+      }
+      return { results: [], meta: { changes: Number(prep().run(...vals).changes) } };
+    };
     return {
       bind: (...a) => stmt(sql, a),
-      first: async <T,>() => ((run().get(...vals) as T) ?? null),
-      all: async <T,>() => ({ results: run().all(...vals) as T[], meta: { changes: 0 } }) as D1Result<T>,
-      run: async () => ({ results: [], meta: { changes: Number(run().run(...vals).changes) } }),
+      first: async <T,>() => ((prep().get(...vals) as T) ?? null),
+      all: async <T,>() => ({ results: prep().all(...vals) as T[], meta: { changes: 0 } }) as D1Result<T>,
+      run: async () => runSync(),
+      runSync,
     };
   };
   return {
     db,
     prepare: (sql) => stmt(sql),
+    // Synchronous inside, like D1's batch: no other request can interleave.
     batch: async (stmts) => {
       db.exec("BEGIN");
       try {
-        const out = [];
-        for (const s of stmts) out.push(await s.run());
+        const out = (stmts as Stmt[]).map((s) => s.runSync());
         db.exec("COMMIT");
         return out;
       } catch (e) {
