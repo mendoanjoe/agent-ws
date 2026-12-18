@@ -42,6 +42,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; overflo
 .badge.ready, .badge.succeeded, .badge.active { color: var(--ok); border-color: var(--ok); }
 .badge.needs_setup, .badge.unverified, .badge.reserved, .badge.running, .badge.expired { color: var(--warn); border-color: var(--warn); }
 .badge.error, .badge.failed, .badge.revoked, .badge.off, .badge.cancelled { color: var(--bad); border-color: var(--bad); }
+.badge.disabled { color: var(--muted); border-color: var(--muted); }
+.reqs { margin: .4rem 0 .6rem; padding-left: 1.1rem; font-size: .88rem; }
+.reqs li { margin: .15rem 0; overflow-wrap: anywhere; }
 .unknown { font-style: italic; color: var(--warn); }
 .warn { color: var(--warn); }
 .detail { font-size: .8rem; color: var(--muted); margin-top: .2rem; overflow-wrap: anywhere; }

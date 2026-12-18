@@ -30,18 +30,25 @@ const OWNER = { email: "owner@example.test", password: "ui check long password" 
 await api("POST", "/auth/bootstrap", { ...OWNER, bootstrap_token: "ui-bootstrap" });
 const allow = ["github.com/acme/*"];
 await api("POST", "/accounts", { provider_id: "local", name: "laptop", max_concurrency: 2, daily_job_limit: 100, repo_allowlist: allow });
-for (const n of ["vers-work", "vers-personal", "vers-lab"]) await api("POST", "/accounts", { provider_id: "vers", name: n, secret_ref: `VERS_KEY_${n.split("-")[1].toUpperCase()}`, cost_cap_cents: 2500, repo_allowlist: allow });
-await api("POST", "/accounts", { provider_id: "ssh", name: "buildbox-with-a-long-name", config: { host: "buildbox.internal.example", workdir: "/srv/checkouts/web" }, repo_allowlist: ["github.com/acme/web"] });
-await api("POST", "/accounts", { provider_id: "colab", name: "colab-research" });
+// No Worker secrets are set here, so managed verify stops at "secret missing": no network.
+for (const n of ["vers-work", "vers-personal", "vers-lab"])
+  await api("POST", "/accounts", { provider_id: "vers", name: n, secret_ref: `VERS_KEY_${n.split("-")[1].toUpperCase()}`, cost_cap_cents: 2500, config: n === "vers-lab" ? {} : { computer_id: `c_${n.split("-")[1]}` }, repo_allowlist: allow });
+await api("POST", "/accounts", { provider_id: "ssh", name: "buildbox-with-a-long-name", cost_cap_cents: 2000, config: { host: "buildbox.internal.example", workdir: "/srv/checkouts/web" }, repo_allowlist: ["github.com/acme/web"] });
+await api("POST", "/accounts", { provider_id: "colab", name: "colab-research", config: { session: "gpu-t4" }, repo_allowlist: allow });
 const dev = await api("POST", "/devices", { name: "work-laptop" });
 await api("POST", "/devices", { name: "ci-runner", scopes: ["read"] });
 const accounts = await api("GET", "/accounts");
-const local = accounts.find((a: any) => a.provider_id === "local");
-await api("POST", `/accounts/${local.id}/runner-check`, { ok: true, detail: "git repository at /Users/me/acme/web" }, dev.key);
+const byName = (n: string) => accounts.find((a: any) => a.name === n);
+await api("POST", `/accounts/${byName("laptop").id}/runner-check`, { ok: true, detail: "git repository at /Users/me/acme/web" }, dev.key);
+await api("POST", `/accounts/${byName("buildbox-with-a-long-name").id}/runner-check`, { ok: true, detail: "ssh buildbox.internal.example works and /srv/checkouts/web exists" }, dev.key);
 for (const a of accounts.filter((a: any) => a.provider_id === "vers")) await api("POST", `/accounts/${a.id}/verify`, {});
-const t1 = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "fix-login", command: ["npm", "test", "--", "--grep", "login"] }, dev.key);
+await api("PATCH", `/accounts/${byName("vers-personal").id}`, { enabled: false });
+const t1 = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "fix-login", provider: "local", command: ["npm", "test", "--", "--grep", "login"] }, dev.key);
 await api("POST", `/tasks/${t1.task.id}/result`, { exit_code: 0, output_tail: "  42 passing (3s)\n", cost_cents: 0 }, dev.key);
-await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "refactor-api", command: ["cargo", "build"] }, dev.key);
+await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "refactor-api", provider: "local", command: ["cargo", "build"] }, dev.key);
+// A running job on the capped ssh box holds a $1.50 cost bound.
+const held = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "e2e-suite", provider: "ssh", estimated_cost_cents: 150, command: ["make", "e2e"] }, dev.key);
+assert.equal(held.task?.estimated_cost_cents, 150, JSON.stringify(held));
 
 // ---- Chrome over CDP ----
 const profile = mkdtempSync(join(tmpdir(), "aws-chrome-"));
@@ -112,13 +119,44 @@ try {
       const theadShown = await evaluate(`(() => { const t = document.querySelector('table.cards thead'); return t ? getComputedStyle(t).display !== 'none' : null })()`);
       if (theadShown !== null) assert.equal(theadShown, !vp.mobile, `${vp.name}/${v}: table header should be ${vp.mobile ? "hidden (card layout)" : "shown"}`);
     }
-    // Honest money: unknown spend renders as "unknown", free provider as $0.00.
+    // Requirements and readiness per provider and account.
+    await evaluate(`location.hash = '#accounts'`);
+    await waitFor(`!!document.querySelector('[data-reqs=vers]')`);
+    const reqs = (id: string) => evaluate(`document.querySelector('[data-reqs=${id}]').innerText`);
+    const vers = await reqs("vers");
+    assert.match(vers, /Worker calls the provider's HTTP API/);
+    assert.match(vers, /computer_id \(an existing one; agent-ws never creates it\)/);
+    assert.match(vers, /Worker secret named by Secret name/);
+    assert.match(vers, /--allow-paid.*--estimated-cost-cents/s);
+    const colab = await reqs("colab");
+    assert.match(colab, /local runner: agent-ws run/);
+    assert.match(colab, /session/);
+    assert.match(colab, /~\/\.agent-ws\/colab\/<account-id>\/.*application_default_credentials\.json/s);
+    assert.match(await reqs("ssh"), /not reported \(spend unknown\)/);
+    assert.match(await reqs("local"), /no provider bill/);
+    const row = (n: string) => `document.querySelector('[data-account="${n}"]')`;
+    const state = (n: string) => evaluate(`${row(n)}.dataset.readiness`);
+    assert.equal(await state("laptop"), "ready");
+    assert.equal(await state("buildbox-with-a-long-name"), "ready");
+    assert.equal(await state("vers-personal"), "disabled");
+    assert.equal(await state("vers-work"), "needs_setup");
+    assert.match(await evaluate(`${row("vers-work")}.innerText`), /VERS_KEY_WORK/, "says which secret is missing");
+    assert.match(await evaluate(`${row("vers-lab")}.innerText`), /missing: computer_id/);
+    assert.match(await evaluate(`${row("colab-research")}.innerText`), /not checked yet: run agent-ws doctor/);
+    assert.match(await evaluate(`${row("colab-research")}.innerText`), /profile ~\/\.agent-ws\/colab\/acc_/);
+    assert.equal(await evaluate(`${row("buildbox-with-a-long-name")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $1.50 reserved · cap $20.00", "a capped account counts spend from $0");
+    assert.equal(await evaluate(`${row("colab-research")}.querySelector('[data-cost]').innerText`), "unknown spent · $0.00 reserved · cap none", "uncapped paid spend is unknown, not $0");
+    assert.equal(await evaluate(`${row("vers-work")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $0.00 reserved · cap $25.00");
+    report.push(`${vp.name}/accounts: requirements, readiness (ready/needs_setup/disabled), reserved vs cap: ok`);
+    // Honest money: unknown spend renders as "unknown", free provider as $0.00, reserved shown.
     await evaluate(`location.hash = '#usage'`);
     await waitFor(`document.querySelector('#nav a.active')?.hash === '#usage'`);
     await sleep(150);
     const text = await evaluate(`document.querySelector('main').innerText`);
     assert.match(text, /unknown/);
     assert.match(text, /\$0\.00/);
+    assert.match(text, /Reserved/);
+    assert.match(text, /\$1\.50/);
     // One-time key modal.
     await evaluate(`location.hash = '#devices'`);
     await waitFor(`!!document.querySelector('#f input[name=name]')`);

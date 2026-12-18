@@ -134,6 +134,31 @@ function openModal(tpl, onSubmit) {
   });
 }
 
+/** What an account of this provider needs before it can run anything. */
+function requirements(m) {
+  const target = m.config_fields.filter((f) => f.required);
+  return h`<ul class="reqs" data-reqs="${m.id}">
+    <li><strong>Runs:</strong> ${m.runner === "managed" ? "Worker calls the provider's HTTP API" : h`local runner: <code>agent-ws run</code> on your device`}</li>
+    <li><strong>Target:</strong> ${target.length ? h`${target.map((f, i) => h`${i ? ", " : ""}<code>${f.key}</code>`)} (an existing one; agent-ws never creates it)` : "this device's repository"}</li>
+    <li><strong>Needs:</strong> ${m.needs_secret ? h`Worker secret named by <em>Secret name</em> (<code>sv push cf</code>); the key never enters D1` : m.id === "colab" ? h`Colab CLI on the device; profile <code>~/.agent-ws/colab/&lt;account-id&gt;/</code>, token <code>…/gcloud/application_default_credentials.json</code>` : m.id === "ssh" ? h`<code>ssh -o BatchMode=yes</code> to the host from the device` : "git and agent-ws on the device"}</li>
+    <li><strong>Cost:</strong> ${m.cost_model === "free" ? "no provider bill (counted as $0)" : m.paid ? h`paid: needs <code>--allow-paid</code>; with a cap, each run reserves <code>--estimated-cost-cents</code> (≥1) and is refused without it` : h`not reported (spend <em>unknown</em>); with a cap, each run needs <code>--estimated-cost-cents</code>`}</li>
+  </ul>`;
+}
+
+/** ready / needs_setup / disabled / error, plus what is missing. */
+function readiness(a, m) {
+  const missing = m.config_fields.filter((f) => f.required && !a.config?.[f.key]).map((f) => f.key);
+  if (m.needs_secret && !a.secret_ref) missing.push("secret name");
+  const state = !a.enabled ? "disabled" : a.status === "error" ? "error" : a.status === "ready" && !missing.length ? "ready" : "needs_setup";
+  const how = m.runner === "managed" ? "Verify" : "run agent-ws doctor on the device";
+  const hint = state === "needs_setup" ? (missing.length ? `missing: ${missing.join(", ")}` : a.status === "unverified" ? `not checked yet: ${how}` : "") : "";
+  return { state, hint };
+}
+
+/** Spent (or unknown) + reserved for running jobs, against the cap. */
+const costLine = (a) =>
+  h`<span data-cost>${money(a.spent_cents)} spent · ${money(a.reserved_cents ?? 0)} reserved · cap ${a.cost_cap_cents == null ? "none" : money(a.cost_cap_cents)}</span>`;
+
 async function accountsView() {
   const [catalog, accounts] = await Promise.all([api("GET", "/catalog"), api("GET", "/accounts")]);
   render(main, h`<h1>Providers</h1>
@@ -149,23 +174,29 @@ async function accountsView() {
           <span class="tag">cost: ${m.cost_model}</span>
           ${Object.entries(m.capabilities).map(([k, v]) => h`<span class="tag ${v ? "yes" : "no"}">${k} ${v ? "✓" : "✗"}</span>`)}
         </p>
+        ${requirements(m)}
         <details><summary>Setup${m.unverified.length ? " and unverified parts" : ""}</summary>
           <ol>${m.setup.map((s) => h`<li>${s}</li>`)}</ol>
           ${m.unverified.length ? h`<p class="warn">Not yet checked against a live account:</p><ul>${m.unverified.map((s) => h`<li>${s}</li>`)}</ul>` : ""}
           ${m.docs_url ? h`<p><a href="${m.docs_url}" target="_blank" rel="noopener">Provider docs</a></p>` : ""}
         </details>
-        ${mine.length ? h`<table class="cards"><thead><tr><th>Account</th><th>Status</th><th>Prio</th><th>Limits</th><th>Spent</th><th>Repos</th><th></th></tr></thead><tbody>
-          ${mine.map((a) => h`<tr class="${a.enabled ? "" : "off"}">
-            <td data-label="Account"><strong>${a.name}</strong>${a.enabled ? "" : h` <span class="badge off">disabled</span>`}</td>
-            <td data-label="Status">${badge(a.status)}<div class="detail">${a.status_detail}</div></td>
+        ${mine.length ? h`<table class="cards"><thead><tr><th>Account</th><th>Readiness</th><th>Prio</th><th>Limits</th><th>Cost</th><th>Repos</th><th></th></tr></thead><tbody>
+          ${mine.map((a) => {
+            const r = readiness(a, m);
+            return h`<tr class="${a.enabled ? "" : "off"}" data-account="${a.name}" data-readiness="${r.state}">
+            <td data-label="Account"><strong>${a.name}</strong>
+              ${m.config_fields.filter((f) => a.config?.[f.key]).map((f) => h`<div class="detail">${f.key}: <code>${a.config[f.key]}</code></div>`)}
+              ${m.id === "colab" ? h`<div class="detail">profile <code>~/.agent-ws/colab/${a.id}/</code></div>` : ""}</td>
+            <td data-label="Readiness">${badge(r.state)}${r.hint ? h`<div class="detail warn">${r.hint}</div>` : ""}<div class="detail">${a.status_detail}</div></td>
             <td data-label="Priority">${a.priority}</td>
-            <td data-label="Limits">${a.max_concurrency} at once · ${a.daily_job_limit ?? "∞"}/day · cap ${a.cost_cap_cents == null ? "none" : money(a.cost_cap_cents)}</td>
-            <td data-label="Spent">${money(a.spent_cents)}</td>
+            <td data-label="Limits">${a.max_concurrency} at once · ${a.daily_job_limit ?? "∞"}/day</td>
+            <td data-label="Cost">${costLine(a)}</td>
             <td data-label="Repos">${a.repo_allowlist.length ? a.repo_allowlist.join(", ") : h`<span class="warn">none allowed</span>`}</td>
             <td class="actions"><button data-verify="${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>
               <button class="secondary" data-toggle="${a.id}" data-on="${a.enabled ? 0 : 1}">${a.enabled ? "Disable" : "Enable"}</button>
               <button class="secondary" data-edit="${a.id}">Edit</button>
-              <button class="danger" data-del="${a.id}">Delete</button></td></tr>`)}
+              <button class="danger" data-del="${a.id}">Delete</button></td></tr>`;
+          })}
           </tbody></table>` : h`<p class="muted">No accounts yet.</p>`}
       </section>`;
     })}`);
@@ -280,9 +311,10 @@ async function workspacesView() {
 async function usageView() {
   const rows = await api("GET", "/usage");
   render(main, h`<h1>Usage</h1><p class="muted"><em>unknown</em> means the provider does not report spend; it is not $0.</p>
-    <table class="cards"><thead><tr><th>Account</th><th>Jobs (24h)</th><th>Active</th><th>Spent</th><th>Cap</th></tr></thead><tbody>
+    <p class="muted">Reserved = cost bounds held by running jobs. A job starts only if spent + reserved + its bound fits the cap.</p>
+    <table class="cards"><thead><tr><th>Account</th><th>Jobs (24h)</th><th>Active</th><th>Spent</th><th>Reserved</th><th>Cap</th></tr></thead><tbody>
     ${rows.map((u) => h`<tr><td data-label="Account">${u.provider_id}/${u.name}</td><td data-label="Jobs (24h)">${u.jobs_24h}</td><td data-label="Active">${u.active}</td>
-      <td data-label="Spent">${money(u.spent_cents)}</td><td data-label="Cap">${u.cost_cap_cents == null ? "none" : money(u.cost_cap_cents)}</td></tr>`)}
+      <td data-label="Spent">${money(u.spent_cents)}</td><td data-label="Reserved">${money(u.reserved_cents ?? 0)}</td><td data-label="Cap">${u.cost_cap_cents == null ? "none" : money(u.cost_cap_cents)}</td></tr>`)}
     </tbody></table>`);
 }
 
