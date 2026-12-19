@@ -416,7 +416,7 @@ const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 /// (`EXEC_TIMEOUT_S`), so the CLI waits longer than that, with margin.
 const CREATE_TIMEOUT_S: u32 = 360;
 
-/// How often a running command renews its task's lease (the server's lasts 15 min).
+/// How often a running command renews its task's lease (the server's lease lasts 15 min).
 /// `AGENT_WS_HEARTBEAT_MS` overrides it (tests).
 fn heartbeat_every() -> std::time::Duration {
     std::env::var("AGENT_WS_HEARTBEAT_MS")
@@ -445,9 +445,9 @@ fn interrupted() -> bool {
 const GUARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// While alive, Ctrl-C, SIGTERM and SIGHUP set [`INTERRUPTED`] instead of killing agent-ws,
-/// so it can stop the command, release the reservation and exit 130. A SIGHUP that was
-/// already ignored (`nohup`, `trap '' HUP`) stays ignored: a closed terminal must not stop
-/// a run its user protected. `None` = left untouched, nothing to restore.
+/// so it can stop the command, release the reservation and exit 130. A signal that was
+/// already ignored (`nohup`, `trap '' HUP INT TERM`, a background job) stays ignored: it
+/// must not stop a run its user protected. `None` = left untouched, nothing to restore.
 struct InterruptGuard([Option<libc::sighandler_t>; 3]);
 
 impl InterruptGuard {
@@ -460,7 +460,7 @@ impl InterruptGuard {
             let mut cur: libc::sigaction = std::mem::zeroed();
             let ignored = libc::sigaction(sig, std::ptr::null(), &mut cur) == 0
                 && cur.sa_sigaction == libc::SIG_IGN;
-            (sig != libc::SIGHUP || !ignored).then(|| libc::signal(sig, h))
+            (!ignored).then(|| libc::signal(sig, h))
         }))
     }
 }
@@ -528,12 +528,13 @@ fn stop_group(child: &mut std::process::Child) -> std::io::Result<std::process::
 
 /// Runs a runner child in its own process group, copying its output through and
 /// capturing it. Every CANCEL_POLL it reads the task and stops the child once the
-/// task is cancelled; Ctrl-C/SIGTERM/SIGHUP(see [`InterruptGuard`]) stops it at once.
+/// task is cancelled; Ctrl-C/SIGTERM/SIGHUP (see [`InterruptGuard`]) stops it at once.
 fn supervise(
     mut cmd: std::process::Command,
     what: &str,
     s: &Session,
     id: &str,
+    json: bool,
 ) -> Result<(i32, String, Ended)> {
     use std::io::{Read, Write};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -545,31 +546,43 @@ fn supervise(
         .process_group(0);
     let mut child = cmd.spawn().with_context(|| format!("run {what}"))?;
     let pg = -(child.id() as libc::pid_t);
-    // The tail, and whether output is closed. A pump prints and captures under the lock and
-    // only while open, so once `supervise` closes it (before it returns and fd 1 is restored)
-    // nothing is printed again: a child that escaped the group (setsid) cannot reach the real
-    // stdout or any reused descriptor, and the tail is exactly what was printed.
+    // The tail, and whether output is closed. A pump captures under the lock, only while open,
+    // then prints outside it, so a stalled reader (`| less`) never blocks `supervise`. Once
+    // closed (before it returns), a pump prints at most the one chunk it already captured, and
+    // never to a restored fd 1: with `--json` the pumps write to stderr directly.
     let captured = Arc::new(Mutex::new((Vec::new(), false)));
+    // Closes output on every return, including an early `?` from try_wait/stop_group.
+    struct Close(Arc<Mutex<(Vec<u8>, bool)>>);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            if let Ok(mut c) = self.0.lock() {
+                c.1 = true;
+            }
+        }
+    }
+    let _close = Close(captured.clone());
     let pump = |mut src: Box<dyn Read + Send>, to_stdout: bool| {
         let captured = captured.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = src.read(&mut buf) {
-                let Ok(mut c) = captured.lock() else { break };
-                if n == 0 || c.1 {
-                    break;
+                {
+                    let Ok(mut c) = captured.lock() else { break };
+                    if n == 0 || c.1 {
+                        break;
+                    }
+                    keep_tail(&mut c.0, &buf[..n], cloud::OUTPUT_TAIL as usize);
                 }
                 let _ = if to_stdout {
                     std::io::stdout().write_all(&buf[..n])
                 } else {
                     std::io::stderr().write_all(&buf[..n])
                 };
-                keep_tail(&mut c.0, &buf[..n], cloud::OUTPUT_TAIL as usize);
             }
         })
     };
     let pumps = [
-        pump(Box::new(child.stdout.take().context("stdout")?), true),
+        pump(Box::new(child.stdout.take().context("stdout")?), !json),
         pump(Box::new(child.stderr.take().context("stderr")?), false),
     ];
     let hb_every = heartbeat_every();
@@ -727,7 +740,7 @@ fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
 
 /// Tells the API the command starts now, after every pre-flight check passed (from here a
 /// cancel or lease expiry charges the estimate), the last one being that `cmd`'s program
-/// resolves. False: a Ctrl-C/SIGTERM/SIGHUPcame after the reservation, so nothing is started and
+/// resolves. False: a Ctrl-C/SIGTERM/SIGHUP came after the reservation, so nothing is started and
 /// the caller cancels it uncharged.
 fn begin(
     s: &Session,
@@ -800,6 +813,7 @@ fn execute(
     ws: &str,
     command: &[String],
     started: &std::cell::Cell<bool>,
+    json: bool,
 ) -> Result<(i32, String, Ended)> {
     let account = &created["account"];
     let id = created["task"]["id"].as_str().unwrap_or("");
@@ -821,7 +835,7 @@ fn execute(
             }
             // Supervised like ssh/colab: heartbeats keep the 15 min lease alive for as long
             // as the command runs; cancel, expiry, key loss and Ctrl-C stop its group.
-            supervise(cmd, "the command", s, id)
+            supervise(cmd, "the command", s, id, json)
         }
         "ssh" => {
             let cfg = |k: &str| account["config"][k].as_str().unwrap_or("").to_string();
@@ -834,7 +848,7 @@ fn execute(
             if !begin(s, id, started, &cmd)? {
                 return not_started();
             }
-            supervise(cmd, "ssh", s, id)
+            supervise(cmd, "ssh", s, id, json)
         }
         "colab" => {
             let (dir, session) = colab_target(account)?;
@@ -846,7 +860,7 @@ fn execute(
             if !begin(s, id, started, &cmd)? {
                 return not_started();
             }
-            let (code, text, ended) = supervise(cmd, "colab ssh", s, id)?;
+            let (code, text, ended) = supervise(cmd, "colab ssh", s, id, json)?;
             if ended == Ended::Ran && colab::vanished(code, &text, &session) {
                 return Err(coded_err(
                     ErrorCode::NotFound,
@@ -872,7 +886,7 @@ fn signal_name() -> &'static str {
     }
 }
 
-/// Ctrl-C/SIGTERM/SIGHUPwhile `POST /tasks` was in flight: no task id yet, so print the request
+/// Ctrl-C/SIGTERM/SIGHUP while `POST /tasks` was in flight: no task id yet, so print the request
 /// id that finds (and cancels) whatever the request made, and exit 130 at once.
 fn report_unsent(request_id: &str, json: bool) -> Result<i32> {
     let how = signal_name();
@@ -901,7 +915,7 @@ fn cancel_note(t: &Value) -> String {
     }
 }
 
-/// After Ctrl-C/SIGTERM/SIGHUP(the command stopped, or never started): cancel the task (bounded
+/// After Ctrl-C/SIGTERM/SIGHUP (the command stopped, or never started): cancel the task (bounded
 /// wait; uncharged unless the command had started), say what is known, exit 130.
 fn report_interrupt(s: &Session, id: &str, started: bool, json: bool) -> Result<i32> {
     let how = signal_name();
@@ -1016,7 +1030,7 @@ fn release_after_error(s: &Session, id: &str, request_id: &str, started: bool, j
     held
 }
 
-/// In the error chain of a failed `run` whose task could not be released: `--json` adds
+/// In the error chain (`--json` only) of a failed `run` whose task could not be released: it adds
 /// `"reservation_held": true` and `task_id` to the error document (see `main`).
 #[derive(Debug)]
 pub struct ReservationHeld {
@@ -1072,7 +1086,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         "provider": o.provider, "account": o.account, "allow_paid": o.allow_paid,
         "estimated_cost_cents": o.estimated_cost_cents, "client_request_id": request_id,
     });
-    // Installed before the request, so a Ctrl-C/SIGTERM/SIGHUPfrom here on is always handled:
+    // Installed before the request, so a Ctrl-C/SIGTERM/SIGHUP from here on is always handled:
     // never a silent exit between the reservation and the command. Held until this function
     // returns, so a second Ctrl-C during cleanup is also caught.
     let _interrupts = InterruptGuard::new();
@@ -1125,7 +1139,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         let started = std::cell::Cell::new(false);
         let ran = {
             let _guard = json.then(StdoutToStderr::new);
-            execute(&s, &created, repo.as_ref(), &ws, &o.command, &started)
+            execute(&s, &created, repo.as_ref(), &ws, &o.command, &started, json)
         };
         if interrupted() {
             return report_interrupt(&s, &id, started.get(), json);
@@ -1157,7 +1171,8 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
             }
             Err(e) => {
                 let held = release_after_error(&s, &id, &request_id, started.get(), json);
-                return Err(if held {
+                // Plain mode already said so on stderr (release_after_error): report it once.
+                return Err(if held && json {
                     e.context(ReservationHeld {
                         task_id: id.clone(),
                     })

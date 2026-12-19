@@ -61,14 +61,25 @@ function restoreFocus(key) {
 const act = (fn) => async (e) => {
   e?.preventDefault?.();
   const focusKey = e?.currentTarget?.dataset?.focusKey; // read now: currentTarget is gone after an await
+  const before = document.activeElement;
+  // Where focus goes after the re-render: back to the trigger, unless the user moved it
+  // while a slow action ran; then it stays there (re-found by its key if inside #main).
+  const target = () => {
+    const at = document.activeElement;
+    if (!at || at === before || at === document.body) return focusKey;
+    return main.contains(at) ? at.dataset.focusKey : undefined;
+  };
+  let key = null;
   try {
     await fn(e);
+    key = target();
     await route();
   } catch (err) {
+    if (key === null) key = target();
     if (err.status === 401) return route();
     flash(err.message);
   }
-  if (focusKey) restoreFocus(focusKey);
+  if (key) restoreFocus(key);
 };
 
 function form(el) {
@@ -164,6 +175,8 @@ function readAccountForm(el, a = {}) {
     repo_allowlist: f.repo_allowlist.split(/[\s,]+/).filter(Boolean),
     config: Object.fromEntries(Object.entries(f).filter(([k, v]) => k.startsWith("cfg.") && v).map(([k, v]) => [k.slice(4), v])),
   };
+  // The version this form was opened at: the API refuses the save (409) if the account changed since.
+  if (a.id) out.settings_version = a.settings_version;
   if ("secret_ref" in f) out.secret_ref = f.secret_ref || null;
   // Sent only when changed: a new runner device resets the account's verification.
   if ("runner_device_id" in f && (f.runner_device_id || null) !== (a.runner_device_id ?? null)) out.runner_device_id = f.runner_device_id || null;
@@ -374,7 +387,7 @@ async function tasksView() {
 
 async function resourcesView() {
   const rows = await api("GET", "/resources");
-  render(main, h`<h1>Reservations</h1><p class="muted">One row per concurrency slot taken. A device's running command renews its lease (15 min) with heartbeats; a managed task's lasts 15 min. An expired lease frees the slot: uncharged if the command never started, its estimate charged if it had.</p>
+  render(main, h`<h1>Reservations</h1><p class="muted">One row per concurrency slot taken. A device's running command renews its lease (15 min) with heartbeats; a managed task's lease lasts 15 min. An expired lease frees the slot: uncharged if the command never started, its estimate charged if it had.</p>
     <table class="cards"><thead><tr><th>Account</th><th>Task</th><th>State</th><th>Reserved</th><th>Released</th></tr></thead><tbody>
     ${rows.map((r) => h`<tr><td data-label="Account">${r.provider_id}/${r.account_name}</td><td data-label="Task"><code>${r.task_id}</code></td>
       <td data-label="State">${badge(r.expired ? "expired" : r.state)}</td><td data-label="Reserved">${when(r.created_at)}</td><td data-label="Released">${when(r.released_at)}</td></tr>`)}

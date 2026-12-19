@@ -244,7 +244,26 @@ test("a verification only counts for the settings it checked: a PATCH mid-verify
     assert.equal(now.status, "unverified", JSON.stringify(now));
     assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready");
   }
-  assert.ok(!("settings_version" in (await get())), "the version stays internal");
+});
+
+test("an Edit form opened before another change cannot save over it", async () => {
+  const o = await ownerApp();
+  const acc = await o.account({ provider_id: "local", name: "box", priority: 10, repo_allowlist: ["github.com/acme/*"] });
+  const opened = acc.settings_version;
+  assert.equal(typeof opened, "number");
+  // Someone else saves first, from a current form.
+  const other = await o.as("PATCH", `/accounts/${acc.id}`, { priority: 20, settings_version: opened });
+  assert.equal(other.status, 200);
+  assert.equal(other.body.settings_version, opened + 1, "every save bumps the version");
+  // The stale form is refused, and the other change stays.
+  const stale = await o.as("PATCH", `/accounts/${acc.id}`, { priority: 30, settings_version: opened });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, "CONFLICT");
+  assert.match(stale.body.error, /changed since the form was opened/);
+  const now = (await o.as("GET", "/accounts")).body.find((a: any) => a.id === acc.id);
+  assert.equal(now.priority, 20);
+  // Without a version (CLI, Enable/Disable) the last write still wins.
+  assert.equal((await o.as("PATCH", `/accounts/${acc.id}`, { priority: 40 })).body.priority, 40);
 });
 
 test("a runner-check only counts for the settings it checked: a PATCH mid-check wins", async () => {

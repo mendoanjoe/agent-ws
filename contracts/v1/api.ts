@@ -93,6 +93,9 @@ export interface Account {
   repo_allowlist: string[];
   verified_at: number | null;
   created_at: number;
+  /** Bumped by every change. Send it back in a PATCH to refuse the save (409) if the
+   *  account changed since it was read. */
+  settings_version: number;
 }
 
 export type AccountInput = Partial<
@@ -109,6 +112,7 @@ export type AccountInput = Partial<
     | "cost_cap_cents"
     | "spent_cents"
     | "repo_allowlist"
+    | "settings_version"
   >
 > & { provider_id?: string };
 
