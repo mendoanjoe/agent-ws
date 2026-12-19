@@ -18,6 +18,9 @@ export function normalizeRepo(raw: string): string {
 
 export const validPattern = (p: string): boolean => REPO.test(p.replace(/\/\*$/, "/x"));
 
+/** Allowlist entry for every repo; only a Local account may hold it, and only for its runner device. */
+export const ALL_REPOS = "*";
+
 /** An empty allowlist allows nothing: repos must be granted explicitly. */
 export const repoAllowed = (allowlist: string[], repo: string): boolean =>
   allowlist.some((p) => p === repo || (p.endsWith("/*") && repo.startsWith(p.slice(0, -1))));

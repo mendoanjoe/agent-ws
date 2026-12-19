@@ -4,7 +4,7 @@ import { ApiErr, type Ctx, body, fail, int, json, newId, optInt, str, strList } 
 import { ADAPTERS } from "./providers/index.ts";
 import { seal, unseal } from "./crypto.ts";
 import { type AccountCtx, type Adapter, ProviderDown, ProviderNoAnswer, type Verification, secretRefError } from "./providers/adapter.ts";
-import { validPattern } from "./workspace.ts";
+import { ALL_REPOS, validPattern } from "./workspace.ts";
 
 // A provider key reaches the Worker one of two ways: pasted in the dashboard (`api_key`,
 // stored AES-GCM encrypted in secret_enc under PROVIDER_KEY_ENCRYPTION_KEY), or, for older
@@ -122,7 +122,9 @@ function fields(b: Record<string, unknown>, adapter: Adapter): Record<string, un
   if ("spent_cents" in b) f.spent_cents = optInt(b.spent_cents, "spent_cents", 0);
   if ("repo_allowlist" in b) {
     const list = strList(b.repo_allowlist, "repo_allowlist");
-    for (const p of list) if (!validPattern(p)) fail(400, "INVALID_INPUT", `repo pattern ${p} must look like github.com/owner/repo or github.com/owner/*`);
+    // A paid provider bills per run, so it must name its repos; Local runs on its own device.
+    if (list.includes(ALL_REPOS) && adapter.manifest.id !== "local") fail(400, "INVALID_INPUT", `only a Local account may allow every repo (${ALL_REPOS}); list ${adapter.manifest.id} repos as github.com/owner/repo or github.com/owner/*`);
+    for (const p of list) if (p !== ALL_REPOS && !validPattern(p)) fail(400, "INVALID_INPUT", `repo pattern ${p} must look like github.com/owner/repo or github.com/owner/*`);
     f.repo_allowlist = JSON.stringify(list);
   }
   return f;
@@ -218,9 +220,9 @@ async function insertAccount(c: Ctx, adapter: Adapter, id: string, f: Record<str
  * The one Local account, made with the first device key: cloud `agent-ws run` needs an account
  * to reserve a slot and count usage, and a local run happens on whichever device asked, so it
  * needs no setup. Ready at once (free; the CLI still checks git and the binary before each run).
- * Its allowlist starts empty: accounts are tried by provider, so allowing repos here would
- * send runs meant for a paid provider to the device instead. The dashboard shows no Local
- * card; the owner adds repos through PATCH /accounts/:id.
+ * Its allowlist is ["*"]: any repo, but only for runs from its runner device, and tried after
+ * every account with an explicit allowlist, so it never takes a run meant for a paid provider.
+ * The dashboard shows no Local card; the owner can narrow it through PATCH /accounts/:id.
  */
 export async function ensureLocalAccount(c: Ctx, device_id: string): Promise<void> {
   if (await c.env.DB.prepare("SELECT 1 FROM accounts WHERE provider_id = 'local'").first()) return;
@@ -228,8 +230,9 @@ export async function ensureLocalAccount(c: Ctx, device_id: string): Promise<voi
     await insertAccount(c, adapterFor("local"), newId("acc"), {
       name: "local",
       runner_device_id: device_id,
+      repo_allowlist: JSON.stringify([ALL_REPOS]),
       status: "ready",
-      status_detail: "runs on the device that asks; made with the first device key",
+      status_detail: "runs any repo on its own device; made with the first device key",
       verified_at: c.now,
     });
   } catch (e) {

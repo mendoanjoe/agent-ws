@@ -65,17 +65,18 @@ node dev/disconnect-check.ts   # workerd: a client drops mid managed exec, with 
    - Colab: a name, then the one command that signs this account in with Google on the
      device (the same one `agent-ws doctor` prints). Then set the session name in Edit.
    - Custom SSH: name, host and remote directory.
-   - Local: no card in the dashboard. The first device key makes one `local` account,
-     ready at once; a local run happens on whichever device asks. Its allowlist starts
-     empty (see below); to allow local runs, set it through the API
-     (`PATCH /api/v1/accounts/<id>` with `repo_allowlist`).
+   - Local: no card in the dashboard and no setup. The first device key makes one `local`
+     account, ready at once, with that device as its runner and the allow-all rule `["*"]`:
+     any repo, but only for runs from that device (a Local account has no provider bill).
+     To narrow it, or to let other devices use it, set explicit repos through the API
+     (`PATCH /api/v1/accounts/<id>` with `repo_allowlist`). Local accounts made before this
+     change keep their stored allowlist.
    - Repo allowlist (`github.com/owner/repo` or `github.com/owner/*`; an empty list allows
      nothing). The Add form prefills it with the repos the owner already allows on enabled
      accounts plus repos already run through agent-ws (exact repos, minus those an
      `owner/*` pattern covers). A fresh install has none, so the form says "no repos allowed
-     yet". The automatic Local account starts empty on purpose: accounts are tried by
-     provider, so allowing repos there would send runs meant for a paid provider to the
-     device instead.
+     yet". `*` (allow every repo) is accepted only on a Local account; the API refuses it
+     with `400 INVALID_INPUT` for any other provider, since a paid one bills per run.
 4. Devices: create a key per device. It is shown once. Scopes: `read`, `run`, and opt-in
    `doctor` (may report `agent-ws doctor` checks).
 5. SSH and Colab accounts: pick their **runner device** (Edit → Advanced). Only that
@@ -155,8 +156,10 @@ key are not affected.
 ## Scheduling rules
 
 - An account takes a task only if it is enabled, `ready`, its adapter can run
-  commands, its allowlist has the repo, and it is under its concurrency slots,
-  daily job limit and cost cap.
+  commands, its allowlist has the repo (a Local `*` counts only for a run from its
+  runner device), and it is under its concurrency slots, daily job limit and cost cap.
+- An account whose allowlist names the repo is tried before an allow-all `*` one, so
+  the automatic Local account never takes a run meant for a paid provider.
 - Candidates are tried in priority order (lower first). A slot is one
   conditional `INSERT`, so concurrent requests cannot overbook. A local-runner task's
   lease (local, ssh and colab alike) is 15 minutes (`RUNNER_LEASE_MS`). The CLI runs every

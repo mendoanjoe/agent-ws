@@ -84,16 +84,41 @@ test("changing credentials resets verification; delete keeps history", async () 
   assert.equal((await o.as("DELETE", `/accounts/${free.id}`)).body.deleted, true);
 });
 
-test("the first device key makes the one Local account: ready, allowing no repo until the owner adds one", async () => {
+test("a fresh device gets a ready Local account that runs any repo from that device only", async () => {
   const o = await ownerApp();
-  await o.device("laptop");
-  await o.device("desktop");
+  const laptop = await o.device("laptop");
+  const desktop = await o.device("desktop");
   const local = (await o.as("GET", "/accounts")).body.filter((a: any) => a.provider_id === "local");
   assert.equal(local.length, 1, "one Local account, not one per device");
-  assert.deepEqual([local[0].name, local[0].status, local[0].repo_allowlist], ["local", "ready", []]);
-  const d = await o.device("third");
-  assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq() })).body.code, "REPO_NOT_ALLOWED", "takes no run until repos are added");
+  assert.deepEqual([local[0].name, local[0].status, local[0].repo_allowlist, local[0].runner_device_id], ["local", "ready", ["*"], laptop.id]);
+  await o.as("PATCH", `/accounts/${local[0].id}`, { max_concurrency: 5 });
+  for (const repo of ["github.com/acme/web", "github.com/someone/else"]) {
+    const r = await o.call("POST", "/tasks", { key: laptop.key, body: runReq({ repo, workspace: repo.split("/")[2] }) });
+    assert.equal(r.status, 201, `${repo}: ${JSON.stringify(r.body)}`);
+    assert.equal(r.body.account.name, "local", "no setup needed on its own device");
+  }
+  const other = await o.call("POST", "/tasks", { key: desktop.key, body: runReq({ workspace: "t2" }) });
+  assert.equal(other.body.code, "REPO_NOT_ALLOWED", "allow-all does not cover another device");
+
+  // An account that names the repo goes before the allow-all fallback, even when sorted after it.
+  const named = await readyLocal(o, { runner_device_id: laptop.id });
+  const r = await o.call("POST", "/tasks", { key: laptop.key, body: runReq({ workspace: "t3" }) });
+  assert.equal(r.body.account.id, named.id);
+
+  // A stored explicit list is kept and works as before, from any device.
   await o.as("PATCH", `/accounts/${local[0].id}`, { repo_allowlist: ["github.com/acme/*"] });
-  const r = await o.call("POST", "/tasks", { key: d.key, body: runReq() });
-  assert.equal(r.body.account.name, "local", "then any device runs on it, no runner check needed");
+  assert.equal((await o.call("POST", "/tasks", { key: desktop.key, body: runReq({ workspace: "t4", account: "local" }) })).status, 201);
+});
+
+test("only a Local account may hold the allow-all repo rule", async () => {
+  const o = await ownerApp();
+  await o.device("laptop");
+  const rule = { repo_allowlist: ["github.com/acme/*", "*"] };
+  const post = await o.as("POST", "/accounts", { provider_id: "vers", name: "vers-all", secret_ref: "VERS_KEY_X", ...rule });
+  assert.deepEqual([post.status, post.body.code], [400, "INVALID_INPUT"]);
+  assert.match(post.body.error,/only a Local account may allow every repo/);
+  const vers = await o.account({ provider_id: "vers", name: "vers-work", secret_ref: "VERS_KEY_X", repo_allowlist: ["github.com/acme/*"] });
+  const patch = await o.as("PATCH", `/accounts/${vers.id}`, rule);
+  assert.equal(patch.status, 400);
+  assert.deepEqual((await o.as("GET", "/accounts")).body.find((a: any) => a.id === vers.id).repo_allowlist,["github.com/acme/*"], "nothing saved");
 });

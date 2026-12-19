@@ -2,7 +2,7 @@
 // idempotent reconciliation that never double-charges or leaks capacity.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ownerApp, readyLocal, runReq } from "./helpers.ts";
+import { ownerApp, readyLocal, runReq, withoutAutoLocal } from "./helpers.ts";
 
 async function capped(cap: number, extra: Record<string, unknown> = {}) {
   const o = await ownerApp();
@@ -106,6 +106,7 @@ test("managed: success charges the bound when cost is unknown; provider failure 
     return Response.json({ state: "running", statusCode: 0, stdout: "ok\n", stderr: "" });
   });
   const d = await o.device("laptop");
+  await withoutAutoLocal(o);
   const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, cost_cap_cents: 50, repo_allowlist: ["github.com/acme/*"] });
   assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready");
   const go = () => o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true, estimated_cost_cents: 20 }) });

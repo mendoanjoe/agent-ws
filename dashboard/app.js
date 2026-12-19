@@ -144,7 +144,8 @@ function blurb(m) {
 
 /** Repos a new account is prefilled with: what other accounts allow plus repos already run. */
 function defaultRepos(accounts, workspaces) {
-  const all = [...new Set([...accounts.filter((a) => a.enabled).flatMap((a) => a.repo_allowlist), ...workspaces.map((w) => w.repo)])];
+  // "*" is Local's allow-all rule; the API refuses it for any other provider.
+  const all = [...new Set([...accounts.filter((a) => a.enabled).flatMap((a) => a.repo_allowlist).filter((r) => r !== "*"), ...workspaces.map((w) => w.repo)])];
   const covers = (p, r) => p !== r && p.endsWith("/*") && r.startsWith(p.slice(0, -1));
   return all.filter((r) => !all.some((p) => covers(p, r))).sort();
 }
@@ -315,7 +316,7 @@ async function accountsView() {
             <td data-label="Priority">${a.priority}</td>
             <td data-label="Limits">${a.max_concurrency} at once · ${a.daily_job_limit ?? "∞"}/day</td>
             <td data-label="Cost">${costLine(a)}</td>
-            <td data-label="Repos">${a.repo_allowlist.length ? a.repo_allowlist.join(", ") : h`<span class="warn">none allowed</span>`}</td>
+            <td data-label="Repos">${a.repo_allowlist.length ? a.repo_allowlist.map((r) => (r === "*" ? "any repo, from its device" : r)).join(", ") : h`<span class="warn">none allowed</span>`}</td>
             <td class="actions"><button data-verify="${a.id}" data-focus-key="verify:${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>
               <button class="secondary" data-toggle="${a.id}" data-on="${a.enabled ? 0 : 1}" data-focus-key="toggle:${a.id}">${a.enabled ? "Disable" : "Enable"}</button>
               <button class="secondary" data-edit="${a.id}" data-focus-key="edit:${a.id}">Edit</button>

@@ -5,7 +5,7 @@ import { sha256 } from "./crypto.ts";
 import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
 import { FETCH_TIMEOUT_MS, ProviderDown, ProviderNoAnswer, isAbort, secretRefError } from "./providers/adapter.ts";
 import { LEASE_MS, cancel, fullReason, markRunning, renewLease, reserve, runnerLease, settle, sweepExpired } from "./resource.ts";
-import { normalizeRepo, repoAllowed, upsertWorkspace } from "./workspace.ts";
+import { ALL_REPOS, normalizeRepo, repoAllowed, upsertWorkspace } from "./workspace.ts";
 
 const OUTPUT_MAX = 64 * 1024;
 const tail = (s: string) => (s.length > OUTPUT_MAX ? s.slice(-OUTPUT_MAX) : s);
@@ -41,10 +41,14 @@ async function getTask(c: Ctx, id: string): Promise<Task> {
 /** Free providers cost a known 0; otherwise the caller's bound (null = unknown). */
 const estimateFor = (a: Account, est: number | null) => (adapterFor(a.provider_id).manifest.cost_model === "free" ? 0 : est);
 
+/** The allow-all entry counts only for a run from the account's own runner device. */
+const allowsRepo = (a: Account, repo: string, device_id: string) =>
+  repoAllowed(a.repo_allowlist, repo) || (a.repo_allowlist.includes(ALL_REPOS) && a.runner_device_id === device_id);
+
 /** Why an account cannot take this task, or null. Limits are checked again atomically in `reserve`. */
-function blocker(a: Account, repo: string, allowPaid: boolean, est: number | null): [ErrorCode, string] | null {
+function blocker(a: Account, repo: string, device_id: string, allowPaid: boolean, est: number | null): [ErrorCode, string] | null {
   const m = adapterFor(a.provider_id).manifest;
-  if (!repoAllowed(a.repo_allowlist, repo)) return ["REPO_NOT_ALLOWED", "repo not in allowlist"];
+  if (!allowsRepo(a, repo, device_id)) return ["REPO_NOT_ALLOWED", "repo not in allowlist"];
   if (!m.capabilities.exec) return ["UNSUPPORTED", `${m.name} cannot run commands yet`];
   if (a.status !== "ready") return ["FORBIDDEN", `not ready (${a.status}): ${a.status_detail}`];
   if (m.needs_secret && !a.api_key_last4 && secretRefError(m, a.secret_ref)) return ["FORBIDDEN", secretRefError(m, a.secret_ref)!];
@@ -112,7 +116,7 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   if (b.provider != null) accounts = accounts.filter((a) => a.provider_id === b.provider);
   if (b.account != null) accounts = accounts.filter((a) => a.id === b.account || a.name === b.account);
   if (!accounts.length) fail(404, "NOT_FOUND", "no enabled account matches that provider/account");
-  if (!accounts.some((a) => repoAllowed(a.repo_allowlist, repo))) fail(403, "REPO_NOT_ALLOWED", `no enabled account allows repo ${repo}`);
+  if (!accounts.some((a) => allowsRepo(a, repo, device_id))) fail(403, "REPO_NOT_ALLOWED", `no enabled account allows repo ${repo}`);
 
   const reasons: string[] = [];
   let code: ErrorCode | null = null;
@@ -120,11 +124,14 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
     code ??= k;
     reasons.push(`${a.provider_id}/${a.name}: ${msg}`);
   };
-  const eligible = accounts.filter((a) => {
-    const why = blocker(a, repo, allowPaid, est);
-    if (why) note(why, a);
-    return !why;
-  });
+  const eligible = accounts
+    .filter((a) => {
+      const why = blocker(a, repo, device_id, allowPaid, est);
+      if (why) note(why, a);
+      return !why;
+    })
+    // Allow-all is the fallback: an account that names the repo goes first (stable sort).
+    .sort((x, y) => Number(x.repo_allowlist.includes(ALL_REPOS)) - Number(y.repo_allowlist.includes(ALL_REPOS)));
 
   // Everything that can reject the input happens before a slot is taken.
   const ws = await upsertWorkspace(c, repo, workspace, device_id);
