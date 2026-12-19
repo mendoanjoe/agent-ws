@@ -45,14 +45,43 @@ node dev/disconnect-check.ts   # workerd: a client drops mid managed exec, with 
 
 ## First run
 
-1. `sv gen BOOTSTRAP_TOKEN -e dev` (and `-e production` for the Worker).
+1. `sv gen BOOTSTRAP_TOKEN -e dev` (and `-e production` for the Worker). Once, also
+   `sv gen PROVIDER_KEY_ENCRYPTION_KEY -e dev` (and `-e production`): the master key that
+   encrypts provider API keys in D1 (32+ characters). After that, adding or rotating a
+   provider key is a dashboard action: no `sv set`, no secret push, no redeploy.
 2. Open the dashboard. With no owner yet it asks for email, password (12+) and the bootstrap token.
    Bootstrap works once; there is no signup. Without `BOOTSTRAP_TOKEN` bootstrap is disabled.
-3. Providers: add named accounts, set priority, limits, cost cap and the repo allowlist
-   (`github.com/owner/repo` or `github.com/owner/*`; an empty list allows nothing).
+3. Providers: **Add account** asks only for what the provider needs; everything else
+   (priority, limits, cost cap, target id, repo allowlist) sits under a collapsed
+   **Advanced** with working defaults.
+   - Vers, Boat, InstaBox, Freestyle: Name (optional) and API key. On save the Worker checks
+     the key with the provider's read-only API (it lists your existing computers, sandboxes
+     or VMs; Vers and InstaBox also say who the key belongs to and report usage), names the
+     account after the provider account (Vers org handle, Boat login, InstaBox org) or the
+     provider id, with `-2`, `-3`, … when that name is taken (a name you type is never
+     changed), uses the target when the key sees exactly one (several: pick one in Edit →
+     Advanced; nothing is ever created or started), stores the key encrypted and verifies
+     it. A rejected key or a missing master key saves nothing.
+   - Colab: a name, then the one command that signs this account in with Google on the
+     device (the same one `agent-ws doctor` prints). Then set the session name in Edit.
+   - Custom SSH: name, host and remote directory.
+   - Local: no provider card and no setup. The first device key makes one `local`
+     account, ready at once, with that device as its runner and the allow-all rule `["*"]`:
+     any repo, but only for runs from that device (a Local account has no provider bill).
+     To narrow it, or to let other devices use it, set explicit repos through the API
+     (`PATCH /api/v1/accounts/<id>` with `repo_allowlist`). Local accounts made before this
+     change keep their stored allowlist. Devices shows it as a row under its device
+     ("local runner: any repo from this device") with Disable/Enable: switch it off if
+     that device's key leaks.
+   - Repo allowlist (`github.com/owner/repo` or `github.com/owner/*`; an empty list allows
+     nothing). The Add form prefills it with the repos the owner already allows on enabled
+     accounts plus repos already run through agent-ws (exact repos, minus those an
+     `owner/*` pattern covers). A fresh install has none, so the form says "no repos allowed
+     yet". `*` (allow every repo) is accepted only on a Local account; the API refuses it
+     with `400 INVALID_INPUT` for any other provider, since a paid one bills per run.
 4. Devices: create a key per device. It is shown once. Scopes: `read`, `run`, and opt-in
    `doctor` (may report `agent-ws doctor` checks).
-5. Local-runner accounts (local, ssh, colab): pick their **runner device** (Edit). Only that
+5. SSH and Colab accounts: pick their **runner device** (Edit → Advanced). Only that
    device, with the `doctor` scope, or the owner can change the account's readiness;
    any other device gets `403`.
 6. On the device: `agent-ws login --url https://<worker>` (paste the key; input is hidden),
@@ -69,7 +98,7 @@ Release order, gates, the reviewed-SHA check and rollback: [release.md](release.
 cd cloud
 wrangler d1 create agent-ws-cloud            # put the id in wrangler.jsonc
 wrangler d1 migrations apply agent-ws-cloud --remote
-sv push cf -e production                     # BOOTSTRAP_TOKEN and provider keys
+sv push cf -e production                     # BOOTSTRAP_TOKEN, PROVIDER_KEY_ENCRYPTION_KEY (once)
 wrangler deploy
 sv links set production https://<worker>
 ```
@@ -82,18 +111,32 @@ sv links set production https://<worker>
 | Session token | SHA-256 hash; cookie is HttpOnly, Secure, SameSite=Strict, 7 days | D1 `sessions` |
 | Device key (`aws_…`, 256 bits) | SHA-256 hash + 8-char prefix; shown once | D1 `devices` |
 | Device key on the device | plaintext, mode 0600, or `AGENT_WS_API_KEY` via `sv run` | `~/.agent-ws/cloud.json` |
-| Provider API key | Workers secret; D1 holds only its **name** (`secret_ref`) | `sv` → `sv push cf` |
+| Provider API key (pasted in the dashboard) | AES-256-GCM, random 96-bit IV, bound to the account id; only the last 4 characters in the clear; write-only (never returned) | D1 `accounts.secret_enc` |
+| Master key for those (`PROVIDER_KEY_ENCRYPTION_KEY`, 32+ characters, hashed to a 256-bit key) | Workers secret, set once | `sv gen` → `sv push cf` |
+| Provider API key, older accounts | Workers secret; D1 holds only its **name** (`secret_ref`) | `sv` → `sv push cf` |
 | SSH keys | ssh-agent / `~/.ssh` on the device; never sent | device |
 | Colab Google sign-in | per-account ADC token `~/.agent-ws/colab/<account-id>/gcloud/application_default_credentials.json`; null keyring, own HOME and sessions file | device |
 
-`secret_ref` names a Worker secret under the provider's own prefix: `VERS_…` for vers,
+A pasted key (`api_key` in `POST`/`PATCH /accounts`) is trimmed, checked with the provider,
+then sealed with AES-GCM under `PROVIDER_KEY_ENCRYPTION_KEY` with the account id as
+additional data, so a D1 export alone does not reveal it and a ciphertext copied onto
+another row does not decrypt. No response carries it or its ciphertext: accounts show
+`api_key_last4` and `provider_info` (what the provider reported), and only to the owner's
+session: device keys get both as null. A run whose key cannot be read fails with that
+reason (`502`, uncharged) and sends nothing to the provider. Edit → API key replaces
+it (empty keeps it). Without the master key, adding a key fails with `503` and nothing is
+saved; a stored key that cannot be decrypted (master key unset or changed) leaves the
+account `needs_setup` with that reason, never a plaintext fallback. A stored key wins over
+`secret_ref`; setting a `secret_ref` again drops the stored key.
+
+`secret_ref` (older accounts, still read as a fallback) names a Worker secret under the provider's own prefix: `VERS_…` for vers,
 `BOAT_…`, `INSTABOX_…`, `FREESTYLE_…` (uppercase `A-Z 0-9 _`, up to 64 characters, e.g.
 `VERS_KEY_WORK`). Local-runner providers (local, ssh, colab) take none. Another provider's
-prefix, `BOOTSTRAP_TOKEN`, `DB` and `ASSETS` are refused (`400`), and the Worker checks
+prefix, `BOOTSTRAP_TOKEN`, `PROVIDER_KEY_ENCRYPTION_KEY`, `DB` and `ASSETS` are refused (`400`), and the Worker checks
 the rule again before it reads the secret, so an account can never make it send another
 binding. Raw-looking values and config keys such as `api_key` are refused. Changing what
-was verified (name, `secret_ref`, config values, repo allowlist or runner device) resets
-the account to `unverified`; saving the Edit form with only priority, caps, spend, limits
+was verified (name, the key or `secret_ref`, config values, repo allowlist or runner device) resets
+the account to `unverified` (a Local account's repos excepted: they are part of no check); saving the Edit form with only priority, caps, spend, limits
 or enabled changed keeps it verified (the Worker compares values). The comparison and
 the reset are one compare-and-set on a settings version, and a verify or `agent-ws doctor`
 result is saved only if the settings it checked are still current, so a check that
@@ -102,8 +145,9 @@ finishes after an Edit never marks the new settings ready. Every save bumps that
 and a save from a form opened before another change is refused (`409 CONFLICT`) instead
 of writing over it. A PATCH without it (CLI, Enable/Disable) still saves. A verify or
 `runner-check` answer has `saved: false` when its result was dropped this way; the
-dashboard and `agent-ws doctor` then say it was not saved, so check again. Adding a
-new key needs `sv push cf` (a secret update), not a code deploy.
+dashboard and `agent-ws doctor` then say it was not saved, so check again. A pasted key
+is verified right away. Adding a key through `secret_ref` needs `sv push cf` (a secret
+update), not a code deploy.
 
 The device key reaches `curl` on file descriptor 3 and a request body on stdin, so neither
 shows up in `ps`. curl always runs with `-q` first, so `~/.curlrc` (a proxy, `--insecure`,
@@ -114,8 +158,13 @@ key are not affected.
 ## Scheduling rules
 
 - An account takes a task only if it is enabled, `ready`, its adapter can run
-  commands, its allowlist has the repo, and it is under its concurrency slots,
-  daily job limit and cost cap.
+  commands, its allowlist has the repo (a Local `*` counts only for a run from its
+  runner device), and it is under its concurrency slots, daily job limit and cost cap.
+- The allow-all `*` account is used only when no candidate account names the repo. If one
+  does (say a paid account) and refuses the run (no `--allow-paid`, cap reached, not
+  ready), the run fails with that refusal (e.g. `PAID_NOT_ALLOWED`); it never falls back
+  to Local. `agent-ws run` ends with `task <id> <state> on <provider>/<account>`.
+- Tasks start only from a device key; an owner session gets `403 FORBIDDEN`.
 - Candidates are tried in priority order (lower first). A slot is one
   conditional `INSERT`, so concurrent requests cannot overbook. A local-runner task's
   lease (local, ssh and colab alike) is 15 minutes (`RUNNER_LEASE_MS`). The CLI runs every
@@ -233,7 +282,8 @@ document also has `"reservation_held": true` and `task_id`: the reservation stay
 | `UNAVAILABLE: cannot reach …` | Wrong URL or no network; `AGENT_WS_API_URL` overrides the saved URL. |
 | `FORBIDDEN: REPO_NOT_ALLOWED` | Add the repo to an account's allowlist. Repo ids come from `origin` (`--repo` overrides). |
 | `LIMIT_EXCEEDED: NO_CAPACITY` | Slots or daily jobs used up; see Reservations, cancel stuck tasks. |
-| Account stays `unverified` | Local-runner accounts (local, ssh, colab) are checked by `agent-ws doctor` on the device, not by the Worker. |
-| Managed account `needs_setup` | Its Workers secret is missing (`sv set NAME -e production && sv push cf -e production`), its target id is not set, or the target is not running (start it yourself). |
+| Account stays `unverified` | SSH and Colab accounts are checked by `agent-ws doctor` on the device, not by the Worker. |
+| Managed account `needs_setup` | No key (Edit → API key), the stored key cannot be decrypted (`PROVIDER_KEY_ENCRYPTION_KEY` unset or changed: paste the key again), an older account's Workers secret is missing (`sv set NAME -e production && sv push cf -e production`), its target id is not set (Edit → Advanced), or the target is not running (start it yourself). |
+| Add account: `503 … PROVIDER_KEY_ENCRYPTION_KEY is not set` | Set the master key once: `sv gen PROVIDER_KEY_ENCRYPTION_KEY -e production && sv push cf -e production`. Nothing was saved. |
 | `LIMIT_EXCEEDED: COST_UNKNOWN` | The account has a cap: pass `--estimated-cost-cents N` (an upper bound). |
 | Colab `NOT_FOUND: … not running` | Start the session yourself in that account's profile; agent-ws never creates one. Not signed in: run the `gcloud auth application-default login` command `agent-ws doctor` prints. |

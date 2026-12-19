@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { handle } from "../src/index.ts";
-import { ORIGIN, ownerApp, readyLocal, runReq } from "./helpers.ts";
+import { ORIGIN, ownerApp, readyLocal, runReq, withoutAutoLocal } from "./helpers.ts";
 
 const active = (o: { DB: any }) => (o.DB.db.prepare("SELECT count(*) AS n FROM resources WHERE state != 'released'").get() as { n: number }).n;
 
@@ -28,6 +28,7 @@ test("local task: reserve -> runner posts result -> released", async () => {
 test("unauthorized repo is rejected before anything is reserved", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
+  await withoutAutoLocal(o);
   await readyLocal(o);
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ repo: "github.com/evil/secrets" }) });
   assert.equal(r.status, 403);
@@ -53,6 +54,7 @@ test("invalid input never leaks a reservation", async () => {
 test("concurrent reservations never exceed max_concurrency", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
+  await withoutAutoLocal(o);
   await readyLocal(o, { max_concurrency: 2 });
   const rs = await Promise.all(Array.from({ length: 8 }, (_, i) => o.call("POST", "/tasks", { key: d.key, body: runReq({ workspace: `w${i}` }) })));
   assert.equal(rs.filter((r) => r.status === 201).length, 2);
@@ -65,6 +67,7 @@ test("concurrent reservations never exceed max_concurrency", async () => {
 test("overflow goes to the next account by priority, never to a paid one", async () => {
   const o = await ownerApp({ FREESTYLE_KEY: "fs-test-secret-value" }, async () => Response.json({ state: "running", statusCode: 0, stdout: "paid ran\n" }));
   const d = await o.device("laptop");
+  await withoutAutoLocal(o);
   const first = await readyLocal(o, { priority: 1, max_concurrency: 1 });
   const second = await readyLocal(o, { priority: 2, max_concurrency: 1 });
   const paid = await o.account({ provider_id: "freestyle", name: "fs", priority: 0, secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/*"] });
@@ -90,6 +93,7 @@ test("overflow goes to the next account by priority, never to a paid one", async
 test("daily job limit and cost cap", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
+  await withoutAutoLocal(o);
   const acc = await readyLocal(o, { daily_job_limit: 2, max_concurrency: 5 });
   for (const w of ["a", "b"]) {
     const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ workspace: w }) });
@@ -162,6 +166,7 @@ test("expired leases do not block new reservations", async () => {
 test("unverified accounts are never picked", async () => {
   const o = await ownerApp();
   const d = await o.device("laptop");
+  await withoutAutoLocal(o);
   await o.account({ provider_id: "colab", name: "colab-1", config: { session: "s1" }, repo_allowlist: ["github.com/acme/*"] });
   await o.account({ provider_id: "local", name: "fresh", repo_allowlist: ["github.com/acme/*"] });
   const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true }) });

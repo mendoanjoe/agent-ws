@@ -40,8 +40,9 @@ test("every cookie mutation, bodyless ones included, needs a same-origin Origin"
   assert.equal((await o.as("GET", "/me")).status, 200);
   assert.equal((await o.call("GET", "/me", { key: victim.key })).status, 200);
   assert.equal((await o.as("GET", `/tasks/${task.id}`)).body.state, "reserved");
+  // Two: the one under test and the Local account made with the first device key.
   const after = (await o.as("GET", "/accounts")).body;
-  assert.deepEqual([after.length, after[0].enabled, after[0].status], [1, true, "ready"]);
+  assert.deepEqual(after.map((a: any) => [a.enabled, a.status]), [[true, "ready"], [true, "ready"]]);
   assert.equal((await o.as("GET", "/devices")).body.length, 2);
 
   // Same-origin dashboard calls and Bearer CLI calls (no Origin) still work.

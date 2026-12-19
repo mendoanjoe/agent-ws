@@ -60,4 +60,12 @@ export async function readyLocal(o: Awaited<ReturnType<typeof ownerApp>>, extra:
   return r.body;
 }
 
-export const runReq = (extra: Record<string, unknown> = {}) => ({ repo: "github.com/acme/web", workspace: "t1", command: ["echo", "hi"], ...extra });
+/** Disables the automatic Local account (allow-all on the first device) for tests about the other accounts' rules. */
+export async function withoutAutoLocal(o: Awaited<ReturnType<typeof ownerApp>>) {
+  const local = (await o.as("GET", "/accounts")).body.find((a: any) => a.provider_id === "local" && a.repo_allowlist.includes("*"));
+  if (!local) throw new Error("no automatic Local account");
+  const r = await o.as("PATCH", `/accounts/${local.id}`, { enabled: false });
+  if (r.status !== 200) throw new Error(JSON.stringify(r.body));
+}
+
+export const runReq =(extra: Record<string, unknown> = {}) => ({ repo: "github.com/acme/web", workspace: "t1", command: ["echo", "hi"], ...extra });

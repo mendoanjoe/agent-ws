@@ -1,4 +1,5 @@
 import type { Device, Scope } from "../../contracts/v1/api.ts";
+import { ensureLocalAccount } from "./account.ts";
 import { PBKDF2_ITER, pbkdf2, randomToken, safeEqual, sha256 } from "./crypto.ts";
 import { type Ctx, body, fail, json, newId, str } from "./http.ts";
 
@@ -138,6 +139,7 @@ export async function createDevice(c: Ctx, p: Principal): Promise<Response> {
   await c.env.DB.prepare("INSERT INTO devices (id, user_id, name, key_hash, key_prefix, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .bind(id, p.user_id, name, await sha256(key), key.slice(0, 8), JSON.stringify([...new Set(scopes)]), c.now)
     .run();
+  await ensureLocalAccount(c, id);
   const row = await c.env.DB.prepare(`SELECT ${DEVICE_COLS} FROM devices WHERE id = ?`).bind(id).first();
   // The only response that ever carries the key.
   return json({ device: deviceRow(row!), key }, 201);

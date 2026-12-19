@@ -20,6 +20,10 @@ provider is one directory plus one import, then a backend deploy.
      Keep the timeout at `EXEC_TIMEOUT_S` or below the provider's maximum.
      **Never create, start or resume a runtime, and never pick a target on your own.**
      A 2xx answer you cannot parse is charged the reservation (it may have run).
+   - `discover(a)`: `discoverWith(a, auth, { list, targets, who?, identity?, name?, use?, usage? })`,
+     read-only GETs run when a key is pasted. `list` (existing targets) is the key check and
+     must succeed; identity and usage are optional extras. Only what the provider's API
+     really offers: no endpoint, no field. It picks a target only when the key sees exactly one.
    - Local-runner providers have no `exec`; teach the CLI (`src/cloud_cmd.rs`:
      `device_check` and `execute`, using `supervise` so cancel kills the command) instead.
 2. Add it to `ADAPTERS` in `cloud/src/providers/index.ts`.
@@ -29,5 +33,6 @@ provider is one directory plus one import, then a backend deploy.
    contract. Add the provider to `MANAGED` there with its official request and response
    shapes: it checks the URL, auth header, request body, that verify is one GET and exec
    one POST (no create call), and the error mapping.
-5. Secrets: the user stores the key with `sv set <ID>_KEY_<ACCOUNT>` and
-   `sv push cf`; the account's `secret_ref` names it. Never accept a key in config.
+5. Secrets: the user pastes the key in the dashboard (`api_key`); the Worker stores it
+   AES-GCM encrypted in D1 under `PROVIDER_KEY_ENCRYPTION_KEY`. Older accounts name a Worker
+   secret (`secret_ref`, `<ID>_…`). Never accept a key in config.

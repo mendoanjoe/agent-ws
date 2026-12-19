@@ -22,9 +22,19 @@ const outbound: string[] = [];
 let boatOk = false;
 // Set to slow one Verify down, to check focus stays where the user moved it meanwhile.
 let stubDelayMs = 0;
-const stub = (async (u: string | URL) => {
+// Encrypts the Vers key pasted through the Add form; the stub plays Vers for that key only.
+process.env.PROVIDER_KEY_ENCRYPTION_KEY = "ui-check-master-key-not-a-secret-0123456789";
+const VERS_UI_KEY = "vers_ui_check_stub_key_9876";
+const stub = (async (u: string | URL, init?: RequestInit) => {
   outbound.push(String(u));
   if (stubDelayMs) await sleep(stubDelayMs);
+  const url = String(u);
+  if (url.startsWith("https://api.vers.sh/") && (init?.headers as Record<string, string>)?.authorization === `Bearer ${VERS_UI_KEY}`) {
+    if (url.includes("/whoami")) return Response.json({ org: { name: "acme-ui" }, user: { email: "owner@example.test" }, api_key: { label: "dashboard" } });
+    if (url.includes("/computers?")) return Response.json({ computers: [{ computer_id: "c_ui", state: "running" }], next_cursor: null });
+    if (url.includes("/usage")) return Response.json({ vm_count: 1, active_totals: { vm_count: 1, vcpus: 2, memory_mib: 2048 } });
+    if (url.endsWith("/computers/c_ui")) return Response.json({ computer_id: "c_ui", state: "running" });
+  }
   return boatOk ? Response.json({ sandbox: { state: "ready" } }) : Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
 }) as typeof fetch;
 const server = await serve(0, ":memory:", stub);
@@ -70,7 +80,7 @@ await api("POST", `/tasks/${t1.task.id}/result`, { exit_code: 0, output_tail: " 
 await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "refactor-api", provider: "local", command: ["cargo", "build"] }, dev.key);
 // A running job on the capped ssh box holds a $1.50 cost bound.
 // An account with task history and nothing running: Delete disables it (QA N6).
-const retired = await api("POST", "/accounts", { provider_id: "local", name: "retired-box", runner_device_id: dev.device.id, repo_allowlist: allow });
+const retired = await api("POST", "/accounts", { provider_id: "ssh", name: "retired-box", runner_device_id: dev.device.id, config: { host: "retired.internal.example", workdir: "/srv/web" }, repo_allowlist: allow });
 await api("POST", `/accounts/${retired.id}/runner-check`, { ok: true, detail: "checked" }, dev.key);
 const old = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "old-job", account: "retired-box", command: ["true"] }, dev.key);
 await api("POST", `/tasks/${old.task.id}/result`, { exit_code: 0, output_tail: "", cost_cents: 0 }, dev.key);
@@ -162,31 +172,23 @@ try {
         report.push(`${vp.name}/resources-lease-text: ok (managed lease 15 min)`);
       }
     }
-    // Requirements and readiness per provider and account.
+    // One short line per provider card, no capability chips; readiness per account.
     await evaluate(`location.hash = '#accounts'`);
-    await waitFor(`!!document.querySelector('[data-reqs=vers]')`);
-    const reqs = (id: string) => evaluate(`document.querySelector('[data-reqs=${id}]').innerText`);
-    const vers = await reqs("vers");
-    assert.match(vers, /Worker calls the provider's HTTP API/);
-    assert.match(vers, /computer_id \(an existing one; agent-ws never creates it\)/);
-    assert.match(vers, /Worker secret named by Secret name/);
-    assert.match(vers, /--allow-paid.*--estimated-cost-cents/s);
-    const colab = await reqs("colab");
-    assert.match(colab, /local runner: agent-ws run/);
-    assert.match(colab, /session/);
-    assert.match(colab, /~\/\.agent-ws\/colab\/<account-id>\/.*application_default_credentials\.json/s);
-    assert.match(await reqs("ssh"), /not reported \(spend unknown\)/);
-    assert.match(await reqs("local"), /no provider bill/);
+    await waitFor(`!!document.querySelector('[data-provider=vers] .blurb')`);
+    const card = (id: string) => evaluate(`document.querySelector('[data-provider=${id}]').innerText`);
+    assert.match(await card("vers"), /Paste an API key; it is checked with Vers and stored encrypted\. Paid: runs need --allow-paid\./);
+    assert.match(await card("colab"), /signed in with Google/);
+    assert.equal(await evaluate(`document.querySelectorAll('.provider .blurb').length`), 6, "exactly one line per provider, no Local card");
+    assert.equal(await evaluate(`document.querySelectorAll('.tag, .reqs').length`), 0, "no capability chips or requirement lists");
+    assert.equal(await evaluate(`!!document.querySelector('[data-provider=local], [data-account=laptop]')`), false, "no Local card (Local is made automatically)");
     const row = (n: string) => `document.querySelector('[data-account="${n}"]')`;
     const state = (n: string) => evaluate(`${row(n)}.dataset.readiness`);
-    assert.equal(await state("laptop"), "ready");
     assert.equal(await state("buildbox-with-a-long-name"), "ready");
     assert.equal(await state("vers-personal"), "disabled");
     assert.equal(await state("boat-revoked"), "error");
     assert.match(await evaluate(`${row("boat-revoked")}.innerText`), /HTTP 401.*credentials rejected; reconnect with a new key/s);
     assert.equal(await evaluate(`${row("boat-revoked")}.querySelector('[data-verify]').innerText`), "Reconnect");
     assert.equal(await evaluate(`getComputedStyle(${row("boat-revoked")}.querySelector('.badge.error')).borderTopStyle`), "solid");
-    assert.match(await reqs("boat"), /The cap gates estimates, not what the provider actually bills/);
     // The row the eye lands on: screenshot the error account on its own.
     await evaluate(`${row("boat-revoked")}.scrollIntoView({ block: 'center' })`);
     await sleep(100);
@@ -195,12 +197,12 @@ try {
     assert.match(await evaluate(`${row("vers-work")}.innerText`), /VERS_KEY_WORK/, "says which secret is missing");
     assert.match(await evaluate(`${row("vers-lab")}.innerText`), /missing: computer_id/);
     assert.match(await evaluate(`${row("colab-research")}.innerText`), /not checked yet: run agent-ws doctor/);
-    assert.match(await evaluate(`${row("colab-research")}.innerText`), /profile ~\/\.agent-ws\/colab\/acc_/);
+    assert.match(await evaluate(`${row("colab-research")}.querySelector('details code').textContent`), /^CLOUDSDK_CONFIG=~\/\.agent-ws\/colab\/acc_\w+\/gcloud gcloud auth application-default login --scopes=openid,/);
     assert.equal(await evaluate(`${row("buildbox-with-a-long-name")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $1.50 reserved · cap $20.00", "a capped account counts spend from $0");
     assert.equal(await evaluate(`${row("colab-research")}.querySelector('[data-cost]').innerText`), "unknown spent · $0.00 reserved · cap none", "uncapped paid spend is unknown, not $0");
     assert.equal(await evaluate(`${row("vers-work")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $0.00 reserved · cap $25.00");
-    report.push(`${vp.name}/accounts: requirements, readiness (ready/needs_setup/disabled/error), reserved vs cap: ok`);
-    assert.match(await evaluate(`${row("laptop")}.innerText`), /runner device: work-laptop/);
+    report.push(`${vp.name}/accounts: one line per provider, readiness (ready/needs_setup/disabled/error), reserved vs cap: ok`);
+    assert.match(await evaluate(`${row("buildbox-with-a-long-name")}.innerText`), /runner device: work-laptop/);
 
     // F3 + F5: Reconnect feedback survives the re-render, and focus returns to the button.
     const boatId = await evaluate(`${row("boat-revoked")}.dataset.row`);
@@ -373,14 +375,52 @@ try {
     await sleep(100);
     assert.equal(await evaluate(`document.activeElement?.tagName`), "H1", "focus on the Devices heading after Revoke");
     report.push(`${vp.name}/devices: focus restored after Revoke: ok`);
-    // Add-account modal.
+    // Add-account modals: only Name and API key show; the rest is under a closed Advanced.
     await evaluate(`location.hash = '#accounts'`);
-    await waitFor(`!!document.querySelector('[data-add=ssh]')`);
+    const visibleFields = `[...document.querySelectorAll('#acc input:not([type=hidden]), #acc select, #acc textarea')].filter((e) => e.checkVisibility()).map((e) => e.name).join(',')`;
+    for (const p of ["vers", "boat", "instabox", "freestyle"]) {
+      await waitFor(`!!document.querySelector('[data-add=${p}]')`);
+      await evaluate(`document.querySelector('[data-add=${p}]').click()`);
+      await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+      assert.equal(await evaluate(visibleFields), "name,api_key", `${vp.name}/${p}: Name and API key only`);
+      assert.equal(await evaluate(`document.querySelector('#acc details.advanced').open`), false);
+      if (p === "vers") writeFileSync(join(OUT, `${vp.name}-add-vers-modal.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+      if (p !== "vers") {
+        // Esc / Cancel: a typed key is gone from the page once the dialog closes.
+        await evaluate(`(() => { document.querySelector('#acc').api_key.value = 'typed-then-cancelled-key'; document.querySelector('#modal').close(); })()`);
+        assert.equal(await evaluate(`document.querySelector('#modal').innerHTML.trim() + [...document.querySelectorAll('input')].map((i) => i.value).join('')`).then((x: string) => x.includes("typed-then-cancelled-key")), false, `${vp.name}/${p}: key wiped on close`);
+      }
+    }
+    // Vers: paste a key, nothing else; the Worker names it and picks the only computer.
+    const versName = `acme-ui${vp.name === "mobile" ? "-m" : ""}`;
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.name.value = '${vp.name === "mobile" ? versName : ""}'; f.api_key.value = '${VERS_UI_KEY}'; f.requestSubmit(); })()`);
+    await waitFor(`!document.querySelector('#modal').open && !!${row(versName)}`);
+    assert.equal(await state(versName), "ready");
+    assert.equal(await evaluate(`document.querySelectorAll('#modal input[name=api_key]').length`), 0, "the pasted key's input is gone after Save");
+    const versRow = await evaluate(`${row(versName)}.innerText`);
+    assert.match(versRow, /org acme-ui · owner@example\.test · key "dashboard"/);
+    assert.match(versRow, /API key …9876/);
+    assert.match(versRow, /computer_id: c_ui/);
+    assert.ok(!versRow.includes(VERS_UI_KEY) && !(await evaluate(`document.body.innerHTML`)).includes(VERS_UI_KEY), "the key is never shown");
+    assert.ok(!JSON.stringify(await api("GET", "/accounts")).includes(VERS_UI_KEY), "nor returned by the API");
+    report.push(`${vp.name}/add-vers: key only → named from Vers, computer picked, ready, key never shown: ok`);
+    // Colab: a name, then the one Google sign-in command for the device.
+    await evaluate(`document.querySelector('[data-add=colab]').click()`);
+    await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+    assert.equal(await evaluate(visibleFields), "name", `${vp.name}/colab: Name only`);
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.name.value = 'colab-${vp.name}'; f.requestSubmit(); })()`);
+    await waitFor(`!!document.querySelector('[data-colab-login]')`);
+    assert.match(await evaluate(`document.querySelector('[data-colab-login]').innerText`), /^CLOUDSDK_CONFIG=~\/\.agent-ws\/colab\/acc_\w+\/gcloud gcloud auth application-default login --scopes=/);
+    writeFileSync(join(OUT, `${vp.name}-add-colab-signin.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+    await evaluate(`document.querySelector('#cancel').click()`);
+    await waitFor(`!document.querySelector('#modal').open`);
+    // SSH keeps host and directory up front (no API to read them from).
     await evaluate(`document.querySelector('[data-add=ssh]').click()`);
-    await waitFor(`document.querySelector('#modal').open`);
+    await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+    assert.equal(await evaluate(visibleFields), "name,cfg.host,cfg.workdir", `${vp.name}/ssh: Name, host, directory`);
     const { data: d2 } = await send("Page.captureScreenshot", { format: "png" });
     writeFileSync(join(OUT, `${vp.name}-add-account-modal.png`), Buffer.from(d2, "base64"));
-    report.push(`${vp.name}/add-account-modal: ok`);
+    report.push(`${vp.name}/add-account-modals: keyed = Name + API key, Colab = Name then sign-in command, SSH = Name + host + dir: ok`);
     await evaluate(`document.querySelector('#modal').close()`);
   }
   console.log(report.join("\n"));

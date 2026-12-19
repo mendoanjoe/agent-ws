@@ -51,12 +51,20 @@ nobody prints or pastes their values.
 3. **Back up**: run `wrangler d1 export agent-ws-cloud --remote --output backup-$(date +%F).sql`
    and note the time for `wrangler d1 time-travel`.
 4. **See what is pending**: run `wrangler d1 migrations list agent-ws-cloud --remote`.
-   From a database at 0003 it lists `0004_settings_version.sql`.
+   From a database at 0003 it lists `0004_settings_version.sql`; from 0004 it lists
+   `0005_provider_keys.sql`.
 5. **Migrate before the code**: `wrangler d1 migrations apply agent-ws-cloud --remote`.
    - The new code reads `accounts.settings_version`, so it must never run before 0004.
    - Applying 0004 under the old Worker is safe (evidence below).
-6. **Secrets**: run `sv push cf -e <staging|production>`, only if the provider keys or
-   `BOOTSTRAP_TOKEN` changed.
+   - 0005 only adds three nullable columns (`secret_enc`, `secret_last4`, `provider_info`).
+     It is safe under the old Worker for the same reasons as 0004: named-column inserts,
+     and `SELECT a.*` mapped by named fields.
+6. **Secrets**: run `sv push cf -e <staging|production>`, only if `BOOTSTRAP_TOKEN`,
+   `PROVIDER_KEY_ENCRYPTION_KEY` or an older account's provider key changed. The first
+   deploy with 0005 needs `PROVIDER_KEY_ENCRYPTION_KEY` once (`sv gen PROVIDER_KEY_ENCRYPTION_KEY
+   -e <env>`); without it the dashboard refuses to store keys (`503`) and older
+   `secret_ref` accounts keep working. Never change it afterwards: stored keys would no
+   longer decrypt (the accounts say so and need their key pasted again).
 7. **Deploy**: `wrangler deploy --tag <APPROVED_SHA> --message "agent-ws <APPROVED_SHA>"`.
 8. **Verify**:
    - `wrangler deployments status` and `wrangler versions view` show the tag;
@@ -86,6 +94,7 @@ Yes. `0004_settings_version.sql` only runs
 | Worker code | `wrangler deployments list` (or `wrangler versions list`), then `wrangler rollback <previous-version-id>` | the code only |
 | First deploy (no earlier version) | remove the route, or disable the Worker in the dashboard | the traffic only; D1 keeps its data |
 | Migration 0004 | none needed: the old code ignores the column. Do not drop it: D1 migrations have no down step, and a later redeploy needs it. | — |
+| Migration 0005 | none needed: the old code ignores the columns. Accounts whose key was pasted in the dashboard have no `secret_ref`, so under the old code they show `needs_setup` until the new code is back (or a `secret_ref` is set). | — |
 | Data | `wrangler d1 time-travel restore agent-ws-cloud --timestamp <before>`, or import the export from step 3 | **everything** written after that point, including good data; last resort only |
 
 **After a code rollback:**

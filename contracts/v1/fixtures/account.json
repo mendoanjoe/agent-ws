@@ -7,6 +7,8 @@
   "status": "needs_setup",
   "status_detail": "secret VERS_KEY_WORK is not set on the Worker: sv set VERS_KEY_WORK -e production, then sv push cf -e production",
   "secret_ref": "VERS_KEY_WORK",
+  "api_key_last4": null,
+  "provider_info": null,
   "runner_device_id": null,
   "config": {
     "computer_id": "vm_EXAMPLE"

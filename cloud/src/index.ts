@@ -17,7 +17,9 @@ const ROUTES: [string, string, "any" | "read" | "run" | "doctor" | "owner" | nul
   ["POST", "/auth/logout", null, (c) => logout(c)],
   ["GET", "/me", "any",(c, _, p) => me(c, p)],
   ["GET", "/catalog", "read", async () => json(Object.values(ADAPTERS).map((a) => a.manifest))],
-  ["GET", "/accounts", "read", async (c) => json(await listAccounts(c))],
+  // What the provider said about the key (identity, usage, last 4) is for the owner only.
+  ["GET", "/accounts", "read", async (c, _, p) =>
+    json((await listAccounts(c)).map((a) => (p.kind === "owner" ? a : { ...a, api_key_last4: null, provider_info: null })))],
   ["POST", "/accounts", "owner", (c) => createAccount(c)],
   ["PATCH", "/accounts/:id", "owner", (c, id) => updateAccount(c, id)],
   ["DELETE", "/accounts/:id", "owner", (c, id) => deleteAccount(c, id)],

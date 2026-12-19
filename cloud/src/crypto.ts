@@ -28,3 +28,27 @@ export function safeEqual(a: string, b: string): boolean {
   for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return d === 0;
 }
+
+const unb64url = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+/** AES-256-GCM key from the master secret (any high-entropy string, hashed to 256 bits). */
+const aesKey = async (master: string) =>
+  crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", enc.encode(master)), "AES-GCM", false, ["encrypt", "decrypt"]);
+
+/**
+ * Encrypts `plain` as `v1.<iv>.<ciphertext+tag>` (base64url). `aad` binds it to one row
+ * (the account id), so a ciphertext copied onto another account does not decrypt.
+ */
+export async function seal(master: string, plain: string, aad: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, await aesKey(master), enc.encode(plain));
+  return `v1.${b64url(iv)}.${b64url(new Uint8Array(ct))}`;
+}
+
+/** Inverse of seal; throws on a wrong master key, another row's ciphertext or any tampering. */
+export async function unseal(master: string, sealed: string, aad: string): Promise<string> {
+  const [v, iv, ct] = sealed.split(".");
+  if (v !== "v1" || !iv || !ct) throw new Error("unknown ciphertext format");
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64url(iv), additionalData: enc.encode(aad) }, await aesKey(master), unb64url(ct));
+  return new TextDecoder().decode(pt);
+}

@@ -77,6 +77,12 @@ export interface Account {
    *  provider's own prefix (`VERS_` for vers, `BOAT_`, `INSTABOX_`, `FREESTYLE_`), e.g.
    *  `VERS_KEY_WORK`. Local-runner providers (local, ssh, colab) take none. */
   secret_ref: string | null;
+  /** Last 4 characters of the API key pasted in the dashboard (stored encrypted in D1), or
+   *  null when none is stored. The key itself is write-only (`api_key` in AccountInput)
+   *  and never returned. A stored key wins over `secret_ref`. */
+  api_key_last4: string | null;
+  /** What the provider reported when the key was saved; null when it has no such API. */
+  provider_info: ProviderInfo | null;
   /** Local-runner accounts: the one device whose `agent-ws doctor` (scope `doctor`) may
    *  report this account's readiness. null = only the owner can. */
   runner_device_id: string | null;
@@ -114,7 +120,23 @@ export type AccountInput = Partial<
     | "repo_allowlist"
     | "settings_version"
   >
-> & { provider_id?: string };
+> & {
+  provider_id?: string;
+  /** Managed providers: the raw API key. Checked against the provider, stored encrypted,
+   *  never returned. Replaces `secret_ref` (sets it to null). */
+  api_key?: string;
+};
+
+/** Read from the provider's own API with the account's key; only what it really offers. */
+export interface ProviderInfo {
+  /** Who the key belongs to, e.g. `org acme · ana@acme.dev · key "ci"`. */
+  identity: string | null;
+  /** Existing targets (Vers computers) the key can see: one page, newest first. */
+  targets: { id: string; state: string }[];
+  /** Provider-reported usage in words, e.g. `3 VMs, 1 active (2 vCPU, 4096 MiB)`; null = not offered. */
+  usage: string | null;
+  checked_at: number;
+}
 
 export interface Device {
   id: string;
