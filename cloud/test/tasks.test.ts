@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ownerApp, readyLocal, runReq } from "./helpers.ts";
+import { handle } from "../src/index.ts";
+import { ORIGIN, ownerApp, readyLocal, runReq } from "./helpers.ts";
 
 const active = (o: { DB: any }) => (o.DB.db.prepare("SELECT count(*) AS n FROM resources WHERE state != 'released'").get() as { n: number }).n;
 
@@ -244,4 +245,45 @@ test("a verification only counts for the settings it checked: a PATCH mid-verify
     assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready");
   }
   assert.ok(!("settings_version" in (await get())), "the version stays internal");
+});
+
+test("a runner-check only counts for the settings it checked: a PATCH mid-check wins", async () => {
+  const o = await ownerApp();
+  const d = await o.device("runner", ["read", "run", "doctor"]);
+  const ssh = await readyLocal(o, { config: { host: "box", workdir: "/w" } }, "ssh");
+  assert.equal((await o.as("PATCH", `/accounts/${ssh.id}`, { runner_device_id: d.id })).status, 200);
+  const check = (body: ReadableStream | string) =>
+    handle(
+      new Request(`${ORIGIN}/api/v1/accounts/${ssh.id}/runner-check`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${d.key}`, "content-type": "application/json" },
+        body,
+        duplex: "half",
+      } as RequestInit),
+      o.env as never,
+      () => Promise.reject(new Error("no network")),
+    ).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  // Unchanged settings: the check marks it ready.
+  assert.equal((await check(JSON.stringify({ ok: true, detail: "checked box" }))).body.status, "ready");
+
+  // The device checked host "box"; its report arrives only after the host moved to "other".
+  let send!: () => void;
+  const sent = new Promise<void>((r) => (send = r));
+  const late = check(
+    new ReadableStream({
+      async pull(ctl) {
+        await sent;
+        ctl.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true, detail: "checked box" })));
+        ctl.close();
+      },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await o.as("PATCH", `/accounts/${ssh.id}`, { config: { host: "other", workdir: "/w" } })).body.status, "unverified");
+  send();
+  const r = await late;
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, "unverified", "a stale check is dropped");
+  assert.equal((await check(JSON.stringify({ ok: true, detail: "checked other" }))).body.status, "ready", "a fresh check counts");
 });

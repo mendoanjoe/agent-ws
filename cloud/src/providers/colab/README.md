@@ -11,7 +11,9 @@
 - Exec: `colab --auth adc --config <profile>/sessions.json ssh -s NAME -- '<shell-quoted argv>'`
   (one argument after `--` is a remote shell line). In 0.8.0 the `-- CMD` form only resolves an existing
   session: if NAME vanished after the listing it prints `[colab] session 'NAME' not found.` and exits 2,
-  creating nothing; agent-ws reports that and cancels uncharged. Only interactive `colab ssh` (no `-s`,
+  creating nothing. agent-ws reports that and cancels the task: charged at its estimate
+  when the session vanished after the start (the server recorded it, so agent-ws cannot
+  prove nothing ran); uncharged when it was missing at the pre-start check. Only interactive `colab ssh` (no `-s`,
   no sessions) and `--proxy-mode -s NAME` auto-create, and agent-ws never uses them.
   Exit code, stdout and stderr pass through; `agent-ws cancel`, Ctrl-C and SIGTERM stop it.
 - Each profile's `home/.config/colab-cli/settings.json` gets `{"enable_update_check": false}`: the daily

@@ -131,10 +131,17 @@ export async function targetVerify(
   const id = a.config[t.field];
   if (!id) return { status: "needs_setup", detail: `set config ${t.field} to an existing target; agent-ws never creates one`, balance_cents: null };
   let body: Record<string, unknown>;
+  const url = t.url(encodeURIComponent(id));
   try {
-    body = (await (await call(a, t.url(encodeURIComponent(id)), t.auth)).json()) as Record<string, unknown>;
+    body = (await (await call(a, url, t.auth)).json()) as Record<string, unknown>;
   } catch (e) {
-    return { status: "error", detail: e instanceof ProviderDown || e instanceof ProviderNoAnswer ? e.message : "unreadable provider response", balance_cents: null };
+    const detail =
+      e instanceof ProviderDown || e instanceof ProviderNoAnswer
+        ? e.message
+        : isAbort(e)
+          ? `${new URL(url).host}: the response body did not arrive within ${FETCH_TIMEOUT_MS / 1000} s`
+          : "unreadable provider response";
+    return { status: "error", detail, balance_cents: null };
   }
   const state = String(t.state(body) ?? "unknown");
   if (t.ready.includes(state)) return { status: "ready", detail: `${t.field} ${id} is ${state}`, balance_cents: null };

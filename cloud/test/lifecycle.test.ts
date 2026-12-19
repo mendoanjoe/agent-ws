@@ -395,3 +395,14 @@ test("managed: a slow body that completes before the abort is unaffected", async
   assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [20, 0]);
   assert.equal(execs(), 1);
 });
+
+test("verify: a body that does not arrive in time says so, not 'unreadable'; nothing is charged", async () => {
+  const o = await ownerApp({ FREESTYLE_KEY: "fs-secret-value" }, async () => stalledBody("application/json", "{"));
+  const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, cost_cap_cents: 500, repo_allowlist: ["github.com/acme/*"] });
+  const v = await o.as("POST", `/accounts/${acc.id}/verify`, {});
+  assert.equal(v.status, 200, JSON.stringify(v.body));
+  assert.equal(v.body.status, "error");
+  assert.match(v.body.status_detail, /api\.freestyle\.sh: the response body did not arrive within 310 s/);
+  assert.doesNotMatch(v.body.status_detail, /unreadable/);
+  assert.deepEqual([v.body.spent_cents, v.body.reserved_cents], [0, 0]);
+});
