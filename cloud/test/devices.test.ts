@@ -100,7 +100,7 @@ test("a fresh device gets a ready Local account that runs any repo from that dev
   const other = await o.call("POST", "/tasks", { key: desktop.key, body: runReq({ workspace: "t2" }) });
   assert.equal(other.body.code, "REPO_NOT_ALLOWED", "allow-all does not cover another device");
 
-  // An account that names the repo goes before the allow-all fallback, even when sorted after it.
+  // An account that names the repo wins over the allow-all fallback, even when sorted after it.
   const named = await readyLocal(o, { runner_device_id: laptop.id });
   const r = await o.call("POST", "/tasks", { key: laptop.key, body: runReq({ workspace: "t3" }) });
   assert.equal(r.body.account.id, named.id);
@@ -108,6 +108,34 @@ test("a fresh device gets a ready Local account that runs any repo from that dev
   // A stored explicit list is kept and works as before, from any device.
   await o.as("PATCH", `/accounts/${local[0].id}`, { repo_allowlist: ["github.com/acme/*"] });
   assert.equal((await o.call("POST", "/tasks", { key: desktop.key, body: runReq({ workspace: "t4", account: "local" }) })).status, 201);
+});
+
+test("a paid account that names the repo and refuses the run fails it; Local is only the fallback for unnamed repos", async () => {
+  const o = await ownerApp({ FREESTYLE_KEY: "fs-test-secret-value" }, async () => Response.json({ state: "running", statusCode: 0, stdout: "paid ran\n" }));
+  const laptop = await o.device("laptop");
+  const fs = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, cost_cap_cents: 10, repo_allowlist: ["github.com/acme/*"] });
+  const run = (extra: Record<string, unknown>) => o.call("POST", "/tasks", { key: laptop.key, body: runReq(extra) });
+
+  const unready = await run({ workspace: "u" });
+  assert.deepEqual([unready.status, unready.body.code], [409, "FORBIDDEN"], `not ready: ${JSON.stringify(unready.body)}`);
+  assert.equal((await o.as("POST", `/accounts/${fs.id}/verify`, {})).body.status, "ready");
+  const unpaid = await run({ workspace: "a" });
+  assert.deepEqual([unpaid.status, unpaid.body.code], [403, "PAID_NOT_ALLOWED"], "no --allow-paid: refused, not run on Local");
+  const capped = await run({ workspace: "b", allow_paid: true, estimated_cost_cents: 20 });
+  assert.notEqual(capped.status, 201, "over the cap: refused, not run on Local");
+  assert.doesNotMatch(JSON.stringify(capped.body), /local\/local/);
+
+  const other = await run({ repo: "github.com/someone/else", workspace: "c" });
+  assert.equal(other.status, 201);
+  assert.equal(other.body.account.name, "local", "a repo no account names runs on Local");
+});
+
+test("an owner session cannot start a task: 403, not a 500", async () => {
+  const o = await ownerApp();
+  await o.device("laptop");
+  const r = await o.as("POST", "/tasks", runReq());
+  assert.deepEqual([r.status, r.body.code], [403, "FORBIDDEN"]);
+  assert.match(r.body.error, /started from a device/);
 });
 
 test("only a Local account may hold the allow-all repo rule", async () => {

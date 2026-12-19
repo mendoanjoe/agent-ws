@@ -201,3 +201,12 @@ test("dashboard: closing any dialog blanks a pasted key; no Local card", () => {
   assert.match(open, /addEventListener\(\s*"close"[\s\S]*input\[name=api_key\][\s\S]*i\.value = ""[\s\S]*render\(modal, h``\)/, "wired before the dialog opens");
   assert.match(app, /catalog\.filter\(\(m\) => m\.id !== "local"\)/);
 });
+
+test("dashboard: each device shows its automatic Local runner with Disable/Enable", () => {
+  const app = readFileSync(new URL("../../dashboard/app.js", import.meta.url), "utf8");
+  const view = app.slice(app.indexOf("async function devicesView"), app.indexOf("// ---------- tasks"));
+  assert.match(view, /a\.runner_device_id === d\.id && a\.repo_allowlist\.includes\("\*"\)/);
+  assert.match(view, /local runner: any repo from this device/);
+  assert.match(view, /data-toggle="\$\{a\.id\}"[\s\S]*"Disable" : "Enable"/);
+  assert.match(view, /querySelectorAll\("\[data-toggle\]"\)[\s\S]*api\("PATCH", `\/accounts\/\$\{b\.dataset\.toggle\}`, \{ enabled:/);
+});

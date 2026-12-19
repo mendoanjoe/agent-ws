@@ -117,6 +117,9 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
   if (b.account != null) accounts = accounts.filter((a) => a.id === b.account || a.name === b.account);
   if (!accounts.length) fail(404, "NOT_FOUND", "no enabled account matches that provider/account");
   if (!accounts.some((a) => allowsRepo(a, repo, device_id))) fail(403, "REPO_NOT_ALLOWED", `no enabled account allows repo ${repo}`);
+  // Allow-all is only the fallback for a repo no account names: a paid account that names it
+  // and refuses the run (no --allow-paid, cap, not ready) fails it, never a silent switch to Local.
+  if (accounts.some((a) => repoAllowed(a.repo_allowlist, repo))) accounts = accounts.filter((a) => !a.repo_allowlist.includes(ALL_REPOS));
 
   const reasons: string[] = [];
   let code: ErrorCode | null = null;
@@ -124,14 +127,11 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
     code ??= k;
     reasons.push(`${a.provider_id}/${a.name}: ${msg}`);
   };
-  const eligible = accounts
-    .filter((a) => {
-      const why = blocker(a, repo, device_id, allowPaid, est);
-      if (why) note(why, a);
-      return !why;
-    })
-    // Allow-all is the fallback: an account that names the repo goes first (stable sort).
-    .sort((x, y) => Number(x.repo_allowlist.includes(ALL_REPOS)) - Number(y.repo_allowlist.includes(ALL_REPOS)));
+  const eligible = accounts.filter((a) => {
+    const why = blocker(a, repo, device_id, allowPaid, est);
+    if (why) note(why, a);
+    return !why;
+  });
 
   // Everything that can reject the input happens before a slot is taken.
   const ws = await upsertWorkspace(c, repo, workspace, device_id);

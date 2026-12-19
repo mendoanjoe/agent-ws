@@ -373,7 +373,10 @@ async function accountsView() {
 // ---------- devices ----------
 
 async function devicesView() {
-  const devices = await api("GET", "/devices");
+  const [devices, accounts] = await Promise.all([api("GET", "/devices"), api("GET", "/accounts")]);
+  // The automatic Local account (allow-all, made with the first device key) has no provider
+  // card; it lives here, under its device, so a leaked key's local runs can be switched off.
+  const runnerOf = (d) => accounts.filter((a) => a.provider_id === "local" && a.runner_device_id === d.id && a.repo_allowlist.includes("*"));
   render(main, h`<h1>Devices</h1>
     <section class="card"><h2>New device key</h2>
       <form id="f" class="row wrap"><label>Device name <input name="name" required maxlength="80" placeholder="work-laptop" data-focus-key="new-device"></label>
@@ -386,7 +389,10 @@ async function devicesView() {
     ${devices.map((d) => h`<tr class="${d.revoked_at ? "off" : ""}" data-device="${d.name}" data-row="${d.id}"><td data-label="Name"><strong>${d.name}</strong></td><td data-label="Key"><code>${d.key_prefix}…</code></td>
       <td data-label="Scopes">${d.scopes.join(", ")}</td><td data-label="Created">${when(d.created_at)}</td><td data-label="Last used">${when(d.last_used_at)}</td>
       <td data-label="State">${d.revoked_at ? badge("revoked") : badge("active")}</td>
-      <td class="actions">${d.revoked_at ? "" : h`<button class="danger" data-revoke="${d.id}" data-focus-key="revoke:${d.id}">Revoke</button>`}</td></tr>`)}
+      <td class="actions">${d.revoked_at ? "" : h`<button class="danger" data-revoke="${d.id}" data-focus-key="revoke:${d.id}">Revoke</button>`}</td></tr>
+      ${runnerOf(d).map((a) => h`<tr class="${a.enabled ? "" : "off"}" data-local-runner="${a.id}"><td data-label="Name" colspan="5">↳ local runner: any repo from this device</td>
+        <td data-label="State">${badge(a.enabled ? "enabled" : "disabled")}</td>
+        <td class="actions"><button class="secondary" data-toggle="${a.id}" data-on="${a.enabled ? 0 : 1}" data-focus-key="toggle:${a.id}">${a.enabled ? "Disable" : "Enable"}</button></td></tr>`)}`)}
     </tbody></table>`);
   $("#f").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -422,6 +428,9 @@ async function devicesView() {
       flash(err.message);
     }
   });
+  main.querySelectorAll("[data-toggle]").forEach((b) =>
+    b.addEventListener("click", act(() => api("PATCH", `/accounts/${b.dataset.toggle}`, { enabled: b.dataset.on === "1" }))),
+  );
   main.querySelectorAll("[data-revoke]").forEach((b) =>
     b.addEventListener("click", act(async () => {
       if (confirm("Revoke this device? Its key stops working at once; other devices are unaffected.")) await api("POST", `/devices/${b.dataset.revoke}/revoke`, {});
