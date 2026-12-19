@@ -63,6 +63,8 @@ node dev/disconnect-check.ts   # workerd: a client drops mid managed exec, with 
 
 ## Deploy (by a human; not run by agents)
 
+Release order, gates, the reviewed-SHA check and rollback: [release.md](release.md).
+
 ```sh
 cd cloud
 wrangler d1 create agent-ws-cloud            # put the id in wrangler.jsonc
