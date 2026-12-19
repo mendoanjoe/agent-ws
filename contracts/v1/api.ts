@@ -227,6 +227,10 @@ export interface RunnerCheck {
   detail: string;
 }
 
+/** Answer of `POST /accounts/:id/verify` and `/runner-check`. `saved: false`: the account's
+ *  settings changed during the check, so the result was dropped; verify again. */
+export type VerifyResult = Account & { saved: boolean };
+
 export interface Resource {
   id: string;
   account_id: string;

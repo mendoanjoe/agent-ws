@@ -278,7 +278,14 @@ try {
     assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === bbId).priority, 170, "the other change stays");
     await evaluate(`document.querySelector('#cancel').click()`);
     await waitFor(`!document.querySelector('#modal').open`);
-    report.push(`${vp.name}/accounts: a stale Edit form is refused with a conflict error: ok`);
+    // The list was refreshed behind the modal: Edit again opens at the current version and saves.
+    await evaluate(`document.querySelector('[data-focus-key="edit:${bbId}"]').click()`);
+    await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+    assert.equal(await evaluate(`document.querySelector('#acc').priority.value`), "170");
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '180'; f.requestSubmit(); })()`);
+    await waitFor(`!document.querySelector('#modal').open`);
+    assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === bbId).priority, 180, "the second Edit saves");
+    report.push(`${vp.name}/accounts: a stale Edit form is refused with a conflict error; Edit again saves: ok`);
 
     // QA N3 + N7: an action far below the fold still shows its feedback on screen, clear of the
     // sticky header; scrolled-to rows are not hidden under the header.

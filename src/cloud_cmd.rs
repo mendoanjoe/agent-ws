@@ -333,6 +333,10 @@ pub fn doctor(json: bool) -> Result<i32> {
                             &json!({ "ok": ok, "detail": detail.chars().take(500).collect::<String>() }),
                         ),
                     ) {
+                        // false: the account's settings changed during the check; it was dropped.
+                        Ok(r) if r["saved"] == false => {
+                            " (not saved: the account's settings changed during the check; run agent-ws doctor again)".to_string()
+                        }
                         Ok(_) => String::new(),
                         Err(e) => format!(" (not reported: {e:#})"),
                     }

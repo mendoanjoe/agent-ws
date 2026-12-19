@@ -100,7 +100,9 @@ result is saved only if the settings it checked are still current, so a check th
 finishes after an Edit never marks the new settings ready. Every save bumps that version
 (`settings_version` on the account); the Edit form sends back the one it was opened at,
 and a save from a form opened before another change is refused (`409 CONFLICT`) instead
-of writing over it. A PATCH without it (CLI, Enable/Disable) still saves. Adding a
+of writing over it. A PATCH without it (CLI, Enable/Disable) still saves. A verify or
+`runner-check` answer has `saved: false` when its result was dropped this way; the
+dashboard and `agent-ws doctor` then say it was not saved, so check again. Adding a
 new key needs `sv push cf` (a secret update), not a code deploy.
 
 The device key reaches `curl` on file descriptor 3 and a request body on stdin, so neither

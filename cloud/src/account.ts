@@ -1,4 +1,4 @@
-import type { Account, AccountStatus } from "../../contracts/v1/api.ts";
+import type { Account, AccountStatus, VerifyResult } from "../../contracts/v1/api.ts";
 import type { Principal } from "./auth.ts";
 import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
 import { ADAPTERS } from "./providers/index.ts";
@@ -159,7 +159,7 @@ export async function updateAccount(c: Ctx, id: string): Promise<Response> {
       .first<Record<string, unknown>>();
     if (!old) return fail(404, "NOT_FOUND", "no account with that id");
     if (expected != null && Number(old.settings_version) !== expected)
-      fail(409, "CONFLICT", "this account was changed since the form was opened; close it, reload and edit again");
+      fail(409, "CONFLICT", "this account was changed since the form was opened; close it and edit again");
     const changed = Object.keys(VERIFIED_AS).some((k) => k in f && VERIFIED_AS[k](f[k]) !== VERIFIED_AS[k](old[k]));
     const bump = { settings_version: Number(old.settings_version) + 1 };
     const set = changed ? { ...f, status: "unverified", status_detail: "settings changed; verify again", verified_at: null, ...bump } : { ...f, ...bump };
@@ -190,12 +190,13 @@ async function settingsVersion(c: Ctx, id: string): Promise<number> {
   return r?.settings_version ?? -1;
 }
 
-/** Saves a result only if the settings it checked are still current; a stale one is dropped. */
-async function saveVerification(c: Ctx, id: string, version: number, v: Verification): Promise<Account> {
-  await c.env.DB.prepare("UPDATE accounts SET status = ?, status_detail = ?, balance_cents = ?, verified_at = ? WHERE id = ? AND settings_version = ?")
+/** Saves a result only if the settings it checked are still current; a stale one is dropped
+ *  (`saved: false`: the settings changed during the check, so verify again). */
+async function saveVerification(c: Ctx, id: string, version: number, v: Verification): Promise<VerifyResult> {
+  const r = await c.env.DB.prepare("UPDATE accounts SET status = ?, status_detail = ?, balance_cents = ?, verified_at = ? WHERE id = ? AND settings_version = ?")
     .bind(v.status, v.detail, v.balance_cents, v.status === "ready" ? c.now : null, id, version)
     .run();
-  return getAccount(c, id);
+  return { ...(await getAccount(c, id)), saved: r.meta.changes === 1 };
 }
 
 /** Verify / reconnect. Managed adapters call the provider; local-runner ones say how to check on the device. */

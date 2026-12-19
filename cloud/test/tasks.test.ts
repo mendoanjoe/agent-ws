@@ -228,10 +228,14 @@ test("a verification only counts for the settings it checked: a PATCH mid-verify
   while (checks < 2) await new Promise((r) => setTimeout(r, 5));
   assert.equal((await o.as("PATCH", `/accounts/${acc.id}`, { config: { vm_id: "vm2" } })).body.status, "unverified");
   release();
-  assert.equal((await verifying).body.status, "unverified", "a stale verify is dropped");
+  const dropped = (await verifying).body;
+  assert.equal(dropped.status, "unverified", "a stale verify is dropped");
+  assert.equal(dropped.saved, false, "and says it was not saved");
   assert.equal((await get()).status, "unverified");
   gate = null;
-  assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready", "a fresh verify of vm2 counts");
+  const fresh = (await o.as("POST", `/accounts/${acc.id}/verify`, {})).body;
+  assert.equal(fresh.status, "ready", "a fresh verify of vm2 counts");
+  assert.equal(fresh.saved, true);
 
   // Two Edit → Saves at once, one moving the target: whichever lands last, it is not left verified.
   for (let i = 0; i < 5; i++) {
@@ -304,5 +308,6 @@ test("a runner-check only counts for the settings it checked: a PATCH mid-check 
   const r = await late;
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.status, "unverified", "a stale check is dropped");
+  assert.equal(r.body.saved, false, "and says it was not saved");
   assert.equal((await check(JSON.stringify({ ok: true, detail: "checked other" }))).body.status, "ready", "a fresh check counts");
 });

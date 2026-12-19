@@ -203,6 +203,8 @@ function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focu
     } catch (err) {
       modal.querySelector(".err")?.remove();
       e.target.insertAdjacentHTML("afterbegin", `<p class="err" role="alert">${esc(err.message)}</p>`);
+      // Stale form: refresh the list behind it, so the next Edit opens at the current version.
+      if (err.status === 409) await route().catch(() => {});
     }
   });
 }
@@ -295,7 +297,8 @@ async function accountsView() {
   main.querySelectorAll("[data-verify]").forEach((b) =>
     b.addEventListener("click", act(async () => {
       const a = await api("POST", `/accounts/${b.dataset.verify}/verify`, {});
-      flash(`${a.name}: ${a.status} — ${a.status_detail}`, a.status === "ready" ? "ok" : "info");
+      if (!a.saved) flash(`${a.name}: not saved, its settings changed during the check; verify again`, "info");
+      else flash(`${a.name}: ${a.status} — ${a.status_detail}`, a.status === "ready" ? "ok" : "info");
     })),
   );
   main.querySelectorAll("[data-toggle]").forEach((b) =>
