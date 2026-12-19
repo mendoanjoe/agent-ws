@@ -57,8 +57,9 @@ node dev/disconnect-check.ts   # workerd: a client drops mid managed exec, with 
    - Vers, Boat, InstaBox, Freestyle: Name (optional) and API key. On save the Worker checks
      the key with the provider's read-only API (it lists your existing computers, sandboxes
      or VMs; Vers and InstaBox also say who the key belongs to and report usage), names the
-     account after the provider account (Vers org, Boat login, InstaBox org) or the provider
-     id, uses the target when the key sees exactly one (several: pick one in Edit →
+     account after the provider account (Vers org handle, Boat login, InstaBox org) or the
+     provider id, with `-2`, `-3`, … when that name is taken (a name you type is never
+     changed), uses the target when the key sees exactly one (several: pick one in Edit →
      Advanced; nothing is ever created or started), stores the key encrypted and verifies
      it. A rejected key or a missing master key saves nothing.
    - Colab: a name, then the one command that signs this account in with Google on the
@@ -115,7 +116,9 @@ A pasted key (`api_key` in `POST`/`PATCH /accounts`) is trimmed, checked with th
 then sealed with AES-GCM under `PROVIDER_KEY_ENCRYPTION_KEY` with the account id as
 additional data, so a D1 export alone does not reveal it and a ciphertext copied onto
 another row does not decrypt. No response carries it or its ciphertext: accounts show
-`api_key_last4` and `provider_info` (what the provider reported). Edit → API key replaces
+`api_key_last4` and `provider_info` (what the provider reported), and only to the owner's
+session: device keys get both as null. A run whose key cannot be read fails with that
+reason (`502`, uncharged) and sends nothing to the provider. Edit → API key replaces
 it (empty keeps it). Without the master key, adding a key fails with `503` and nothing is
 saved; a stored key that cannot be decrypted (master key unset or changed) leaves the
 account `needs_setup` with that reason, never a plaintext fallback. A stored key wins over

@@ -166,7 +166,7 @@ function accountForm(m, a = {}, devices = [], repos = []) {
   return h`<form id="acc">
     <input type="hidden" name="provider_id" value="${m.id}">
     <label>Name${isNew ? " (optional)" : ""} <input name="name" ${isNew ? "" : "required"} maxlength="60" value="${a.name ?? ""}" placeholder="${m.needs_secret ? `from your ${m.name} account, else ${m.id}` : m.id}"></label>
-    ${m.needs_secret ? h`<label>API key <input name="api_key" type="password" autocomplete="off" spellcheck="false" ${isNew ? "required" : ""} placeholder="${a.api_key_last4 ? `…${a.api_key_last4} (leave empty to keep)` : ""}">
+    ${m.needs_secret ? h`<label>API key <input name="api_key" type="password" autocomplete="new-password" spellcheck="false" ${isNew ? "required" : ""} placeholder="${a.api_key_last4 ? `…${a.api_key_last4} (leave empty to keep)` : ""}">
       <small>${a.secret_ref && !a.api_key_last4 ? h`Now read from the Worker secret <code>${a.secret_ref}</code>. Paste a key to store it here instead. ` : ""}Checked with ${m.name} on save, stored encrypted, never shown again.</small></label>` : ""}
     ${m.id === "colab" && isNew ? h`<p class="muted">After you save, you get the one command that signs this account in with Google on your device.</p>` : ""}
     ${upFront.map((f) => h`<label>${f.label} <input name="cfg.${f.key}" ${f.required ? "required" : ""} value="${cfg[f.key] ?? ""}"></label>`)}

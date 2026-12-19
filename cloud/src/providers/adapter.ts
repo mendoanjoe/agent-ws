@@ -110,6 +110,8 @@ async function why(res: Response, host: string): Promise<string> {
 /** One provider call. Network errors and non-2xx answers throw ProviderDown with a safe message. */
 export async function call(a: AccountCtx, url: string, auth: Auth, body?: unknown): Promise<Response> {
   const host = new URL(url).host;
+  // No key (unset, or a stored one that cannot be decrypted): say why, never send an empty Bearer.
+  if (!a.secret) throw new ProviderDown(missingSecret(a).detail);
   let res: Response;
   try {
     res = await a.fetch(url, {

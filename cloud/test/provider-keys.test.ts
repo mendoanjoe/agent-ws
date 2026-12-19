@@ -1,6 +1,7 @@
 // API keys pasted in the dashboard: checked with the provider, stored AES-GCM encrypted in
 // D1, never returned; legacy secret_ref accounts keep working.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { seal, unseal } from "../src/crypto.ts";
 import { ownerApp, runReq } from "./helpers.ts";
@@ -146,4 +147,49 @@ test("legacy secret_ref accounts keep working; a pasted key replaces the referen
   const back = await o.as("PATCH", `/accounts/${acc.id}`, { secret_ref: "VERS_KEY_WORK" });
   assert.deepEqual([back.body.secret_ref, back.body.api_key_last4], ["VERS_KEY_WORK", null]);
   assert.ok(!dump(o).includes('"secret_enc":"v1.'));
+});
+
+test("real Vers org names (<uuid>:<handle>) give the handle; a taken default name gets a suffix", async () => {
+  const v = versMock({ org: "0f1e2d3c-4b5a-4968-8776-655443322110:ana-handle" });
+  const o = await ownerApp({ PROVIDER_KEY_ENCRYPTION_KEY: MASTER }, v.fetcher);
+  const names: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const r = await o.as("POST", "/accounts", { provider_id: "vers", api_key: KEY });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    names.push(r.body.name);
+    assert.equal(r.body.provider_info.name, undefined, "the default name is not stored as provider info");
+  }
+  assert.deepEqual(names, ["ana-handle", "ana-handle-2", "ana-handle-3"]);
+  assert.equal((await o.as("POST", "/accounts", { provider_id: "vers", name: "ana-handle", api_key: KEY })).status, 409, "a name the owner typed is never changed");
+});
+
+test("device keys do not see the key's last 4 or what the provider reported; the owner does", async () => {
+  const o = await ownerApp({ PROVIDER_KEY_ENCRYPTION_KEY: MASTER }, versMock().fetcher);
+  await o.as("POST", "/accounts", { provider_id: "vers", api_key: KEY });
+  const d = await o.device("laptop", ["read"]);
+  const owner = (await o.as("GET", "/accounts")).body.find((a: any) => a.provider_id === "vers");
+  const dev = (await o.call("GET", "/accounts", { key: d.key })).body.find((a: any) => a.provider_id === "vers");
+  assert.equal(owner.api_key_last4, "wxyz");
+  assert.ok(owner.provider_info);
+  assert.deepEqual([dev.api_key_last4, dev.provider_info], [null, null]);
+});
+
+test("a run whose stored key cannot be read fails with the reason and sends nothing", async () => {
+  const v = versMock();
+  const o = await ownerApp({ PROVIDER_KEY_ENCRYPTION_KEY: MASTER }, v.fetcher);
+  const acc = (await o.as("POST", "/accounts", { provider_id: "vers", api_key: KEY, repo_allowlist: ["github.com/acme/*"] })).body;
+  assert.equal(acc.status, "ready");
+  const d = await o.device("laptop");
+  (o.env as Record<string, unknown>).PROVIDER_KEY_ENCRYPTION_KEY = MASTER + "-rotated";
+  const sent = v.seen.length;
+  const r = await o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true }) });
+  assert.equal(r.body.code, "PROVIDER_UNREACHABLE");
+  assert.match(r.body.error, /stored API key cannot be decrypted/);
+  assert.equal(v.seen.length, sent, "no request with an empty Bearer header");
+  assert.equal((await o.as("GET", "/tasks")).body[0].state, "failed");
+});
+
+test("dashboard: the API key input asks password managers not to fill the dashboard password", () => {
+  const app = readFileSync(new URL("../../dashboard/app.js", import.meta.url), "utf8");
+  assert.match(app, /<input name="api_key" type="password" autocomplete="new-password"/);
 });

@@ -6,7 +6,8 @@
   `ready` only when `state` is `running` (other states: starting, booting, paused, sleeping, … → `needs_setup`).
 - Key check on save (read-only, OpenAPI https://docs.vers.sh/api-reference/openapi.json):
   `GET /api/v2/computers?limit=50` → `computers[].{computer_id,state}` (must succeed);
-  `GET /api/v2/whoami` → `org.name`, `user.email`, `api_key.label` (identity; the org name is the default account name);
+  `GET /api/v2/whoami` → `org.name`, `user.email`, `api_key.label` (identity; the default account name is the org handle: real personal orgs are named
+  `<user uuid>:<handle>`, which the spec does not say, so the uuid prefix is dropped);
   `GET /api/v2/usage?limit=1` → `vm_count`, `active_totals.{vm_count,vcpus,memory_mib}` (VM allocations, not money).
   Vers has no balance or billing endpoint, so `balance_cents` stays null.
 - Exec: `POST https://api.vers.sh/api/v2/computers/{computer_id}/exec` with

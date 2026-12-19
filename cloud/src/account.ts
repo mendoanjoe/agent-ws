@@ -161,7 +161,7 @@ async function takeKey(c: Ctx, adapter: Adapter, b: Record<string, unknown>, id:
       fail(rejected ? 400 : 502, rejected ? "INVALID_INPUT" : "PROVIDER_UNREACHABLE", `${m.name} did not accept the key (${msg}); nothing was saved`);
     }
   }
-  Object.assign(f, { secret_enc: await seal(master!, key, id), secret_last4: key.slice(-4), secret_ref: null, provider_info: info && JSON.stringify(info) });
+  Object.assign(f, { secret_enc: await seal(master!, key, id), secret_last4: key.slice(-4), secret_ref: null, provider_info: info && JSON.stringify({ ...info, name: undefined }) });
   return info;
 }
 
@@ -180,9 +180,20 @@ export async function createAccount(c: Ctx): Promise<Response> {
   await checkRunnerDevice(c, f);
   const id = newId("acc");
   const info = await takeKey(c, adapter, b, id, f);
-  f.name ??= info?.name ?? adapter.manifest.id;
+  const named = "name" in f;
+  const base = String(info?.name ?? adapter.manifest.id).slice(0, 57);
+  f.name ??= base;
   defaultTarget(adapter, f, {}, info);
-  await insertAccount(c, adapter, id, f);
+  // A default name that is taken gets a suffix (-2, -3, …): the key was already accepted.
+  for (let n = 2; ; n++) {
+    try {
+      await insertAccount(c, adapter, id, f);
+      break;
+    } catch (e) {
+      if (named || n > 20 || !(e instanceof ApiErr && e.code === "CONFLICT")) throw e;
+      f.name = `${base}-${n}`;
+    }
+  }
   if (info) await verifyNow(c, id);
   return json(await getAccount(c, id), 201);
 }

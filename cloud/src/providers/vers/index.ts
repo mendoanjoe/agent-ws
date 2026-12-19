@@ -38,7 +38,8 @@ export const vers: Adapter = {
       targets: (b) => b.computers?.map((c: Record<string, unknown>) => ({ id: c.computer_id, state: c.state })),
       who: `${API}/whoami`,
       identity: (w) => [w.org?.name && `org ${w.org.name}`, w.user?.email, w.api_key?.label && `key "${w.api_key.label}"`],
-      name: (w) => w.org?.name,
+      // Real personal orgs are named "<user uuid>:<handle>" (not in the spec): keep the handle.
+      name: (w) => String(w.org?.name ?? "").replace(/^[0-9a-f]{8}-[0-9a-f-]{27}:/i, "") || null,
       use: `${API}/usage?limit=1`,
       usage: (u) => (typeof u.vm_count === "number" ? `${u.vm_count} VMs, ${u.active_totals?.vm_count ?? "?"} active (${u.active_totals?.vcpus ?? "?"} vCPU, ${u.active_totals?.memory_mib ?? "?"} MiB)` : null),
     }),
