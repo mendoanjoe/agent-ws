@@ -905,6 +905,53 @@ test("supervision: bounded output tail, leftover children killed after the leade
     assert.deepEqual([th.state, th.interrupted, th.cost_cents], ["cancelled", "SIGHUP", 0]);
     await until(() => gone(Number(readFileSync(pidfile, "utf8"))), "the hung-up command to be killed");
     assert.equal(await active(), 0);
+
+    // SIGHUP already ignored (nohup, trap '' HUP) stays ignored: the terminal closing does
+    // not stop the run; it finishes and settles with the command's own exit code.
+    const args = (tag: string) => ["run", "--account", "here", "--json", "--", "sh", "-c", `echo $$ > ${join(w.tmp, tag)}; sleep 2; echo finished-${tag}; exit 4`];
+    const protectedRuns: [string, string, string[]][] = [
+      ["nohup", "nohup", [BIN, ...args("nohup.pid")]],
+      ["trap", "sh", ["-c", `trap '' HUP; exec "$0" "$@"`, BIN, ...args("trap.pid")]],
+    ];
+    for (const [tag, cmd, argv] of protectedRuns) {
+      const p = spawn(cmd, argv, { cwd: w.repo, env: { ...process.env, ...w.env } });
+      let stdout = "";
+      let stderr = "";
+      p.stdout.on("data", (d) => (stdout += d));
+      p.stderr.on("data", (d) => (stderr += d));
+      p.stdin.end();
+      const code = new Promise<number>((ok) => p.on("close", (c) => ok(c ?? -1)));
+      await until(() => existsSync(join(w.tmp, `${tag}.pid`)), `${tag}: the command to start`);
+      p.kill("SIGHUP"); // what the shell does to its jobs when the terminal closes
+      assert.equal(await code, 4, `${tag}: ${stderr}`);
+      const t = pureJson({ code: 4, stdout, stderr });
+      assert.deepEqual([t.state, t.exit_code, t.interrupted], ["failed", 4, undefined], tag);
+      assert.match(t.output_tail, new RegExp(`finished-${tag}\\.pid`));
+      assert.equal(await active(), 0);
+    }
+
+    // A child that escaped the group (setsid) keeps printing after the leader exits: with
+    // --json, stdout is still exactly one JSON document, the rest is on stderr, and the
+    // stored tail is exactly what was printed (nothing is added after it was taken).
+    const escaped = `perl -MPOSIX -e 'POSIX::setsid(); $|=1; for (1..40) { print "escaped $_\\n"; select(undef,undef,undef,0.1) }' & sleep 0.3; echo leader; exit 0`;
+    const e = await w.cli(["run", "--account", "here", "--json", "--", "sh", "-c", escaped]);
+    assert.equal(e.code, 0, e.stderr);
+    assert.equal(e.stdout.trim().split("\n").length, 1, `one line on stdout:\n${e.stdout}`);
+    const te = pureJson(e);
+    assert.ok(e.stdout.startsWith("{") && e.stdout.endsWith("}\n"), "nothing printed around the document");
+    assert.match(e.stderr, /escaped 1\n/);
+    assert.match(te.output_tail, /leader\n/);
+    assert.equal(te.output_tail, e.stderr, "the stored tail is exactly the output that was printed");
+    assert.equal((await stored(te.id)).output_tail, te.output_tail);
+    await sleep(1500); // the escaped child's later lines are dropped, not written anywhere
+    assert.equal(await active(), 0);
+
+    // Plain mode says when background processes were stopped; it says nothing otherwise.
+    const bg = await w.cli(["run", "--account", "here", "--", "sh", "-c", "sleep 300 & echo hi"]);
+    assert.equal(bg.code, 0, bg.stderr);
+    assert.match(bg.stderr, /the background processes it left running were stopped/);
+    const plain = await w.cli(["run", "--account", "here", "--", "echo", "hi"]);
+    assert.doesNotMatch(plain.stderr, /background processes/);
   } finally {
     w.server.close();
   }
@@ -919,7 +966,7 @@ test("a failed run after /start: cancel without never_ran when started, never_ra
   const realCurl = execFileSync("sh", ["-c", "command -v curl"], { encoding: "utf8" }).trim();
   writeFileSync(
     join(bin, "curl"),
-    `#!/bin/sh\nfor a; do last="$a"; done\ncase "$FAKE_START:$last" in\n  uncertain:*/start) "${realCurl}" "$@" >/dev/null 2>&1; echo "curl: (28) Operation timed out" >&2; exit 28;;\n  reject:*/start) printf '{"code":"CONFLICT","error":"task is cancelled"}\\n409'; exit 0;;\nesac\nexec "${realCurl}" "$@"\n`,
+    `#!/bin/sh\nfor a; do last="$a"; done\ncase "$FAKE_START:$last" in\n  uncertain:*/start) "${realCurl}" "$@" >/dev/null 2>&1; echo "curl: (28) Operation timed out" >&2; exit 28;;\n  reject:*/start) printf '{"code":"CONFLICT","error":"task is cancelled"}\\n409'; exit 0;;\n  down:*/cancel) echo "curl: (7) Failed to connect" >&2; exit 7;;\nesac\nexec "${realCurl}" "$@"\n`,
   );
   chmodSync(join(bin, "curl"), 0o755);
   try {
@@ -971,6 +1018,21 @@ test("a failed run after /start: cancel without never_ran when started, never_ra
     assert.deepEqual([tc.state, tc.cost_cents, tc.started_at], ["cancelled", null, null]);
     assert.match(tc.error, /before start: the runner reported the command never ran/);
     assert.equal(await spent(), 100);
+    assert.equal((await w.account("box")).reserved_cents, 0);
+
+    // The spawn fails after the start and the API is unreachable for the cancel: --json says
+    // so in the error document, machine-readably, and stdout stays empty.
+    const broken2 = join(w.tmp, "broken-ssh-2");
+    writeFileSync(broken2, "#!/nonexistent/interpreter\n");
+    chmodSync(broken2, 0o755);
+    const h = await go("req_n3_release_down", { AGENT_WS_SSH: broken2, FAKE_START: "down" });
+    assert.equal(h.code, 1, h.stderr);
+    assert.equal(h.stdout, "");
+    const doc = JSON.parse(h.stderr.trim().split("\n").at(-1)!);
+    const th = await task("req_n3_release_down");
+    assert.deepEqual([doc.ok, doc.reservation_held, doc.task_id], [false, true, th.id]);
+    assert.equal(th.state, "running", "the reservation is still held");
+    assert.equal((await w.cli(["cancel", th.id, "--json"])).code, 0);
     assert.equal((await w.account("box")).reserved_cents, 0);
   } finally {
     w.server.close();

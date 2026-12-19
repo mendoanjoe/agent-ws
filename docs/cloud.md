@@ -138,8 +138,11 @@ key are not affected.
   to 360 s for `POST /tasks` (the Worker's provider timeout is 300 s); on a timeout,
   dropped connection or Ctrl-C it prints the request id: `agent-ws cancel --request-id ID`
   or a retry with `--request-id ID` settles it (`GET /api/v1/tasks?client_request_id=ID`).
-  A replayed managed task still `reserved` was never handed to the provider and will
-  not run (cancel it, uncharged); one that is `running` is at the provider and settles
+  A replayed managed task still `reserved` is not yet handed to the provider: the
+  original request may still start it, or it was cut off and never will. Check again
+  with the same `--request-id`, or stop it with `agent-ws cancel --request-id ID`
+  (uncharged while it is still reserved); otherwise its lease expires it uncharged. One
+  that is `running` is at the provider and settles
   when it returns (see the managed lease above).
 - Paid providers are skipped unless the request says `allow_paid`
   (`agent-ws run --allow-paid`), even when the account is named. A full free
@@ -166,11 +169,13 @@ key are not affected.
   difference; pick estimates as upper bounds.
 - A local-runner task is **started** (`POST /tasks/:id/start`, sets `started_at`) right
   before the command is spawned, after every gate (Colab session, binary, ssh). The binary
-  gate resolves the program the way the spawn does (a path as given, else the first
-  executable regular file on `PATH`); a missing or non-executable binary is refused
-  before the start, uncharged. A spawn that still fails after the start (the file was
-  removed after the check, a broken `#!` interpreter, an exec error the check cannot
-  see) is charged the estimate like any started run. Before
+  gate is a file probe with the same search rules as the spawn (a path as given, else the
+  first regular file on `PATH` that this user may execute, checked with `access(X_OK)`);
+  a missing or non-executable binary is refused before the start, uncharged. It does not
+  run the file, so it cannot see a wrong architecture, a missing shared library, a broken
+  `#!` interpreter, or the file being removed or changed between the check and the spawn.
+  A spawn that fails after the start for such a reason is charged the estimate like any
+  started run. Before
   that, cancel, Ctrl-C, a failed gate and lease expiry release the reservation
   **without charging**. After it, cancel (CLI, dashboard or owner), Ctrl-C and lease
   expiry charge the estimate once, atomically. The runner may say `never_ran` on cancel
@@ -193,10 +198,15 @@ key are not affected.
   so: run `agent-ws cancel ID` later, or the lease expires the task. SIGKILL cannot be
   handled: the command keeps running unsupervised (no heartbeats, no cancel, nothing
   stops it) until the lease fails the task, charged its estimate if it had started.
+  A run started with SIGHUP ignored (`nohup agent-ws run …`, or after `trap '' HUP`)
+  keeps ignoring it: it survives a closed terminal and settles normally.
 - When the command's leader exits, whatever it left running in its process group (a
   `server &`) gets TERM, then KILL after 2 s, so `run` returns at once with the
-  leader's exit code. A child that left the group (`setsid`, `nohup` + its own group)
-  is not tracked.
+  leader's exit code; in plain mode it says on stderr that the background processes
+  were stopped. `exit_code` and `output_tail` describe the main process. A child that
+  left the group (`setsid`, `nohup` + its own group) is not stopped, and what it prints
+  after the main process exited (plus up to 1 s to drain) is dropped, never written to
+  stdout or kept in `output_tail`.
 
 ## CLI output
 
@@ -204,6 +214,9 @@ key are not affected.
 `agent-ws run --json -- cmd | jq .` works; the command's own output goes to stderr and
 is also in `output_tail`. `run` streams the output live and keeps only its last 64 KiB
 in memory; that tail is what `output_tail` stores and `--json` prints. Errors print `{ok:false, code, error}` on stderr with exit 1.
+When a failed `run` could not release its task (the API was unreachable), the error
+document also has `"reservation_held": true` and `task_id`: the reservation stays until
+`agent-ws cancel TASK_ID` or its lease expires.
 
 ## Troubleshooting
 

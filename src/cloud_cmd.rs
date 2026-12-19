@@ -445,23 +445,33 @@ fn interrupted() -> bool {
 const GUARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// While alive, Ctrl-C, SIGTERM and SIGHUP set [`INTERRUPTED`] instead of killing agent-ws,
-/// so it can stop the command, release the reservation and exit 130.
-struct InterruptGuard([libc::sighandler_t; 3]);
+/// so it can stop the command, release the reservation and exit 130. A SIGHUP that was
+/// already ignored (`nohup`, `trap '' HUP`) stays ignored: a closed terminal must not stop
+/// a run its user protected. `None` = left untouched, nothing to restore.
+struct InterruptGuard([Option<libc::sighandler_t>; 3]);
 
 impl InterruptGuard {
     fn new() -> Self {
         INTERRUPTED.store(0, std::sync::atomic::Ordering::SeqCst);
         let h = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // SAFETY: installs a handler that only stores to an atomic.
-        Self(GUARDED.map(|sig| unsafe { libc::signal(sig, h) }))
+        // SAFETY: sigaction with a null new action only reads the disposition; signal()
+        // installs a handler that only stores to an atomic.
+        Self(GUARDED.map(|sig| unsafe {
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            let ignored = libc::sigaction(sig, std::ptr::null(), &mut cur) == 0
+                && cur.sa_sigaction == libc::SIG_IGN;
+            (sig != libc::SIGHUP || !ignored).then(|| libc::signal(sig, h))
+        }))
     }
 }
 
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
         for (sig, old) in GUARDED.iter().zip(self.0) {
-            // SAFETY: restores the handlers saved in `new`.
-            unsafe { libc::signal(*sig, old) };
+            if let Some(old) = old {
+                // SAFETY: restores the handlers saved in `new`.
+                unsafe { libc::signal(*sig, old) };
+            }
         }
     }
 }
@@ -472,7 +482,7 @@ enum Ended {
     Ran,
     /// The task was cancelled elsewhere; the command was stopped.
     Cancelled,
-    /// Ctrl-C / SIGTERM here; the command was stopped.
+    /// Ctrl-C / SIGTERM / SIGHUP here; the command was stopped.
     Interrupted,
     /// The device lost the task: key revoked (401/403), lease expired or the task
     /// finished on the server (409), or it is gone (404). The command was stopped.
@@ -518,7 +528,7 @@ fn stop_group(child: &mut std::process::Child) -> std::io::Result<std::process::
 
 /// Runs a runner child in its own process group, copying its output through and
 /// capturing it. Every CANCEL_POLL it reads the task and stops the child once the
-/// task is cancelled; Ctrl-C/SIGTERM (see [`InterruptGuard`]) stops it at once.
+/// task is cancelled; Ctrl-C/SIGTERM/SIGHUP(see [`InterruptGuard`]) stops it at once.
 fn supervise(
     mut cmd: std::process::Command,
     what: &str,
@@ -535,13 +545,18 @@ fn supervise(
         .process_group(0);
     let mut child = cmd.spawn().with_context(|| format!("run {what}"))?;
     let pg = -(child.id() as libc::pid_t);
-    let captured = Arc::new(Mutex::new(Vec::new()));
+    // The tail, and whether output is closed. A pump prints and captures under the lock and
+    // only while open, so once `supervise` closes it (before it returns and fd 1 is restored)
+    // nothing is printed again: a child that escaped the group (setsid) cannot reach the real
+    // stdout or any reused descriptor, and the tail is exactly what was printed.
+    let captured = Arc::new(Mutex::new((Vec::new(), false)));
     let pump = |mut src: Box<dyn Read + Send>, to_stdout: bool| {
         let captured = captured.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = src.read(&mut buf) {
-                if n == 0 {
+                let Ok(mut c) = captured.lock() else { break };
+                if n == 0 || c.1 {
                     break;
                 }
                 let _ = if to_stdout {
@@ -549,9 +564,7 @@ fn supervise(
                 } else {
                     std::io::stderr().write_all(&buf[..n])
                 };
-                if let Ok(mut c) = captured.lock() {
-                    keep_tail(&mut c, &buf[..n], cloud::OUTPUT_TAIL as usize);
-                }
+                keep_tail(&mut c.0, &buf[..n], cloud::OUTPUT_TAIL as usize);
             }
         })
     };
@@ -613,7 +626,9 @@ fn supervise(
         // The command (the group leader) exited. Whatever it left in its group (`server &`)
         // would hold the pipes open with no heartbeat: end the group (TERM, KILL after 2 s),
         // then give the pumps a moment to drain. Escaped children (setsid) are not waited on.
-        end_group(pg);
+        if end_group(pg) {
+            BACKGROUND_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while pumps.iter().any(|p| !p.is_finished()) && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -622,7 +637,13 @@ fn supervise(
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    let mut bytes = captured.lock().map(|c| c.clone()).unwrap_or_default();
+    let mut bytes = match captured.lock() {
+        Ok(mut c) => {
+            c.1 = true;
+            std::mem::take(&mut c.0)
+        }
+        Err(_) => Vec::new(),
+    };
     keep_tail(&mut bytes, &[], cloud::OUTPUT_TAIL as usize);
     Ok((code, String::from_utf8_lossy(&bytes).into_owned(), ended))
 }
@@ -637,22 +658,29 @@ fn keep_tail(buf: &mut Vec<u8>, data: &[u8], max: usize) {
     }
 }
 
+/// Set when [`end_group`] stopped background processes the command left behind, so `run`
+/// can say so (plain mode).
+static BACKGROUND_STOPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Ends what is left of a process group whose leader already exited and was reaped:
 /// SIGTERM, then SIGKILL if anything is still there after 2 s. Nothing left: a no-op.
-fn end_group(pg: libc::pid_t) {
+/// True if something was left to stop.
+fn end_group(pg: libc::pid_t) -> bool {
     // SAFETY: signals only the process group created for the command (kill(pg, 0) probes it).
     unsafe {
         if libc::kill(pg, libc::SIGTERM) != 0 {
-            return;
+            return false;
         }
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < until {
             if libc::kill(pg, 0) != 0 {
-                return;
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         libc::kill(pg, libc::SIGKILL);
+        true
     }
 }
 
@@ -699,7 +727,7 @@ fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
 
 /// Tells the API the command starts now, after every pre-flight check passed (from here a
 /// cancel or lease expiry charges the estimate), the last one being that `cmd`'s program
-/// resolves. False: a Ctrl-C/SIGTERM came after the reservation, so nothing is started and
+/// resolves. False: a Ctrl-C/SIGTERM/SIGHUPcame after the reservation, so nothing is started and
 /// the caller cancels it uncharged.
 fn begin(
     s: &Session,
@@ -729,10 +757,15 @@ fn begin(
 /// shortcut: a file removed or broken (bad #! interpreter) after this check still fails
 /// at spawn, after start; that is charged, and docs/cloud.md says so.
 fn resolve_program(cmd: &std::process::Command) -> Result<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::ffi::OsStrExt;
     let prog = std::path::Path::new(cmd.get_program());
+    // A regular file this user may execute (access X_OK, so an execute bit for another
+    // user only does not count).
     let runnable = |p: &std::path::Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        std::fs::metadata(p).is_ok_and(|m| m.is_file())
+            && std::ffi::CString::new(p.as_os_str().as_bytes())
+                // SAFETY: a NUL-terminated path; access() only reads it.
+                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
     };
     let found = if prog.as_os_str().as_encoded_bytes().contains(&b'/') {
         runnable(prog).then(|| prog.to_path_buf())
@@ -839,7 +872,7 @@ fn signal_name() -> &'static str {
     }
 }
 
-/// Ctrl-C/SIGTERM while `POST /tasks` was in flight: no task id yet, so print the request
+/// Ctrl-C/SIGTERM/SIGHUPwhile `POST /tasks` was in flight: no task id yet, so print the request
 /// id that finds (and cancels) whatever the request made, and exit 130 at once.
 fn report_unsent(request_id: &str, json: bool) -> Result<i32> {
     let how = signal_name();
@@ -868,7 +901,7 @@ fn cancel_note(t: &Value) -> String {
     }
 }
 
-/// After Ctrl-C/SIGTERM (the command stopped, or never started): cancel the task (bounded
+/// After Ctrl-C/SIGTERM/SIGHUP(the command stopped, or never started): cancel the task (bounded
 /// wait; uncharged unless the command had started), say what is known, exit 130.
 fn report_interrupt(s: &Session, id: &str, started: bool, json: bool) -> Result<i32> {
     let how = signal_name();
@@ -959,8 +992,9 @@ fn release_body(started: bool) -> Value {
 /// did record the start (the /start answer was lost), a plain cancel settles it, charged.
 /// A task that already ended answers 409 twice and nothing changes. Says what was charged,
 /// or how to release it if the API could not be reached, on stderr, unless `json` (there
-/// stderr carries only the error document).
-fn release_after_error(s: &Session, id: &str, request_id: &str, started: bool, json: bool) {
+/// stderr carries only the error document, which gets `reservation_held`). True if the
+/// reservation is still held (the cancel did not reach the server).
+fn release_after_error(s: &Session, id: &str, request_id: &str, started: bool, json: bool) -> bool {
     let cancel = |body: Value| {
         cloud::call_within(s, "POST", &format!("/tasks/{id}/cancel"), Some(&body), 10)
     };
@@ -968,16 +1002,34 @@ fn release_after_error(s: &Session, id: &str, request_id: &str, started: bool, j
     if !started && matches!(&done, Err(e) if refused_as_started(e)) {
         done = cancel(release_body(true));
     }
-    if json {
-        return;
+    let held = matches!(&done, Err(e) if agent_ws::error_code(e) != ErrorCode::Conflict);
+    if !json {
+        match &done {
+            Ok(t) => eprintln!("agent-ws: task {id}: {}", cancel_note(t)),
+            // 409: it already ended (settled once by the server); nothing to release.
+            Err(_) if !held => {}
+            Err(e) => eprintln!(
+                "agent-ws: task {id} could not be released ({e:#}); run `agent-ws cancel {id}` (or `agent-ws cancel --request-id {request_id}`) once the API is reachable, otherwise its lease expires it"
+            ),
+        }
     }
-    match &done {
-        Ok(t) => eprintln!("agent-ws: task {id}: {}", cancel_note(t)),
-        // 409: it already ended (settled once by the server); nothing to release.
-        Err(e) if agent_ws::error_code(e) == ErrorCode::Conflict => {}
-        Err(e) => eprintln!(
-            "agent-ws: task {id} could not be released ({e:#}); run `agent-ws cancel {id}` (or `agent-ws cancel --request-id {request_id}`) once the API is reachable, otherwise its lease expires it"
-        ),
+    held
+}
+
+/// In the error chain of a failed `run` whose task could not be released: `--json` adds
+/// `"reservation_held": true` and `task_id` to the error document (see `main`).
+#[derive(Debug)]
+pub struct ReservationHeld {
+    pub task_id: String,
+}
+
+impl std::fmt::Display for ReservationHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "task {} still holds its reservation until it is cancelled or its lease expires",
+            self.task_id
+        )
     }
 }
 
@@ -1020,7 +1072,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
         "provider": o.provider, "account": o.account, "allow_paid": o.allow_paid,
         "estimated_cost_cents": o.estimated_cost_cents, "client_request_id": request_id,
     });
-    // Installed before the request, so a Ctrl-C/SIGTERM from here on is always handled:
+    // Installed before the request, so a Ctrl-C/SIGTERM/SIGHUPfrom here on is always handled:
     // never a silent exit between the reservation and the command. Held until this function
     // returns, so a second Ctrl-C during cleanup is also caught.
     let _interrupts = InterruptGuard::new();
@@ -1095,10 +1147,23 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
                     format!("command stopped: {why}; task {id}"),
                 ));
             }
-            Ok((c, out, Ended::Ran)) => (c, out),
+            Ok((c, out, Ended::Ran)) => {
+                if !json && BACKGROUND_STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!(
+                        "agent-ws: the command exited and the background processes it left running were stopped"
+                    );
+                }
+                (c, out)
+            }
             Err(e) => {
-                release_after_error(&s, &id, &request_id, started.get(), json);
-                return Err(e);
+                let held = release_after_error(&s, &id, &request_id, started.get(), json);
+                return Err(if held {
+                    e.context(ReservationHeld {
+                        task_id: id.clone(),
+                    })
+                } else {
+                    e
+                });
             }
         };
         let cost = if created["account"]["provider_id"] == "local" {
@@ -1275,7 +1340,20 @@ mod tests {
         let f = std::env::temp_dir().join(format!("aws-noexec-{}", std::process::id()));
         std::fs::write(&f, "#!/bin/sh\n").unwrap();
         assert!(resolve_program(&std::process::Command::new(&f)).is_err());
+        // Executable for the group and others but not for its owner (this user): refused.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o655)).unwrap();
+        let others_only = resolve_program(&std::process::Command::new(&f));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program(&std::process::Command::new(&f)).is_ok());
         std::fs::remove_file(&f).unwrap();
+        // Root may execute any file with an execute bit, so only check as a normal user.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                others_only.is_err(),
+                "an execute bit for others only is refused"
+            );
+        }
     }
 
     #[test]

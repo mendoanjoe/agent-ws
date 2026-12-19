@@ -42,7 +42,7 @@ description: Create, checkpoint, sync, inspect, land, and clean up isolated copy
   - `agent-ws cancel <TASK_ID> --json`
   - Sign-in is the user's job (`agent-ws login`, or `sv run -- agent-ws ...` with `AGENT_WS_API_KEY`). Never print or store the key.
 - **JSON errors**:
-  - With `--json`, failures print `{"ok":false,"code":"<CODE>","error":"..."}` to `stderr` and exit `1`.
+  - With `--json`, failures print `{"ok":false,"code":"<CODE>","error":"..."}` to `stderr` and exit `1`. A failed `run` whose task could not be released adds `"reservation_held":true,"task_id":"..."` (cancel it later, or its lease expires it).
   - Codes: `ALREADY_EXISTS`, `NOT_FOUND`, `CONFLICT`, `DIRTY`, `UNTRUSTED_HOOKS`, `LOW_DISK`, `INVALID_INPUT`, `SELF_ACTION_BLOCKED`, `UNSUPPORTED_FS`, `GIT_ERROR`, `INTERNAL`, and for cloud commands `UNAUTHORIZED`, `FORBIDDEN` (repo not allowed, paid not allowed, missing scope), `LIMIT_EXCEEDED` (concurrency, daily jobs, cost cap), `UNAVAILABLE` (API or provider unreachable). The server's own code leads the message, e.g. `REPO_NOT_ALLOWED: ...`.
 "#;
 
@@ -433,11 +433,15 @@ fn main() {
         Err(e) => {
             if json {
                 let code = agent_ws::error_code(&e);
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "ok": false,
                     "code": code,
                     "error": format!("{e:#}"),
                 });
+                if let Some(h) = e.downcast_ref::<cloud_cmd::ReservationHeld>() {
+                    payload["reservation_held"] = true.into();
+                    payload["task_id"] = h.task_id.clone().into();
+                }
                 eprintln!("{payload}");
             } else {
                 eprintln!("agent-ws: {e:#}");

@@ -164,7 +164,9 @@ export interface Task {
   command: string[];
   state: TaskState;
   runner: Runner;
+  /** The command's main process only. Background processes it left in its process group are stopped when it exits. */
   exit_code: number | null;
+  /** The last 64 KiB of the main process's stdout and stderr (and what its process group printed before the main process exited). */
   output_tail: string;
   error: string | null;
   estimated_cost_cents: number | null;
@@ -207,7 +209,9 @@ export interface TaskCreated {
  *   renewed by heartbeats).
  */
 export interface TaskResult {
+  /** The main process's exit code (see `Task.exit_code`). */
   exit_code: number;
+  /** See `Task.output_tail`. */
   output_tail: string;
   cost_cents?: number | null;
 }
