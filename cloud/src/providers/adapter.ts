@@ -183,7 +183,7 @@ export async function discoverWith(
   const ts = o.targets(list ?? {});
   return {
     name: (who && text(o.name?.(who))?.slice(0, 60)) ?? null,
-    identity: (who && o.identity?.(who).map(text).filter(Boolean).join(" · ")) || null,
+    identity: (who && o.identity?.(who).map(text).filter(Boolean).join(" · ").slice(0, 200)) || null,
     // shortcut: first page only; a key with more targets picks one by id in Edit.
     targets: Array.isArray(ts) ? ts.map((t) => ({ id: String(t.id), state: String(t.state ?? "unknown") })) : [],
     usage: (use && o.usage?.(use)) || null,

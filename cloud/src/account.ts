@@ -1,6 +1,6 @@
 import type { Account, AccountStatus, VerifyResult } from "../../contracts/v1/api.ts";
 import type { Principal } from "./auth.ts";
-import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
+import { ApiErr, type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
 import { ADAPTERS } from "./providers/index.ts";
 import { seal, unseal } from "./crypto.ts";
 import { type AccountCtx, type Adapter, ProviderDown, ProviderNoAnswer, type Verification, secretRefError } from "./providers/adapter.ts";
@@ -210,13 +210,18 @@ async function insertAccount(c: Ctx, adapter: Adapter, id: string, f: Record<str
  */
 export async function ensureLocalAccount(c: Ctx, device_id: string): Promise<void> {
   if (await c.env.DB.prepare("SELECT 1 FROM accounts WHERE provider_id = 'local'").first()) return;
-  await insertAccount(c, adapterFor("local"), newId("acc"), {
-    name: "local",
-    runner_device_id: device_id,
-    status: "ready",
-    status_detail: "runs on the device that asks; made with the first device key",
-    verified_at: c.now,
-  });
+  try {
+    await insertAccount(c, adapterFor("local"), newId("acc"), {
+      name: "local",
+      runner_device_id: device_id,
+      status: "ready",
+      status_detail: "runs on the device that asks; made with the first device key",
+      verified_at: c.now,
+    });
+  } catch (e) {
+    // A concurrent first device made it: fine. Never fail the device (its key is shown once).
+    if (!(e instanceof ApiErr && e.code === "CONFLICT")) throw e;
+  }
 }
 
 const asIs = (v: unknown) => String(v ?? "");
