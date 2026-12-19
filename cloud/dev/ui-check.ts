@@ -272,12 +272,22 @@ try {
     await evaluate(`document.querySelector('[data-focus-key="edit:${bbId}"]').click()`);
     await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
     await api("PATCH", `/accounts/${bbId}`, { priority: 170 });
-    await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '180'; f.requestSubmit(); })()`);
+    // Submitted from the bottom of the form (scrolled to Save, as on a phone).
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '180'; f.querySelector('button:not([type])').scrollIntoView({ block: 'end' }); f.requestSubmit(); })()`);
     await waitFor(`!!document.querySelector('#acc .err')`);
     assert.match(await evaluate(`document.querySelector('#acc .err').innerText`), /changed since the form was opened/);
+    // QA M1: the error is focused and on screen, not left above the scrolled dialog.
+    await waitFor(`document.activeElement === document.querySelector('#acc .err')`);
+    assert.ok(
+      await evaluate(`(() => { const r = document.querySelector('#acc .err').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()`),
+      `${vp.name}: the conflict error is in view`,
+    );
+    writeFileSync(join(OUT, `${vp.name}-stale-edit-conflict.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
     assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === bbId).priority, 170, "the other change stays");
     await evaluate(`document.querySelector('#cancel').click()`);
     await waitFor(`!document.querySelector('#modal').open`);
+    // QA N4: the list re-rendered behind the dialog; Cancel still returns focus to the row's Edit.
+    await waitFor(`document.activeElement?.dataset.focusKey === 'edit:${bbId}'`);
     // The list was refreshed behind the modal: Edit again opens at the current version and saves.
     await evaluate(`document.querySelector('[data-focus-key="edit:${bbId}"]').click()`);
     await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
@@ -285,7 +295,7 @@ try {
     await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '180'; f.requestSubmit(); })()`);
     await waitFor(`!document.querySelector('#modal').open`);
     assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === bbId).priority, 180, "the second Edit saves");
-    report.push(`${vp.name}/accounts: a stale Edit form is refused with a conflict error; Edit again saves: ok`);
+    report.push(`${vp.name}/accounts: a stale Edit form is refused with a focused, visible conflict error; Cancel returns focus to Edit; Edit again saves: ok`);
 
     // QA N3 + N7: an action far below the fold still shows its feedback on screen, clear of the
     // sticky header; scrolled-to rows are not hidden under the header.

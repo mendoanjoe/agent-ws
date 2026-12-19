@@ -192,7 +192,12 @@ function readAccountForm(el, a = {}) {
 function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focusKey) {
   render(modal, tpl);
   modal.showModal();
-  modal.querySelector("#cancel")?.addEventListener("click", () => modal.close());
+  // The opener may have been re-rendered while open (a 409 refreshes the list): find it again.
+  modal.querySelector("#cancel")?.addEventListener("click", () => {
+    modal.close();
+    const at = document.activeElement;
+    if (opener && (!at || at === document.body || modal.contains(at))) restoreFocus(opener);
+  });
   modal.querySelector("form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -202,7 +207,11 @@ function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focu
       restoreFocus(opener ?? "");
     } catch (err) {
       modal.querySelector(".err")?.remove();
-      e.target.insertAdjacentHTML("afterbegin", `<p class="err" role="alert">${esc(err.message)}</p>`);
+      e.target.insertAdjacentHTML("afterbegin", `<p class="err" role="alert" tabindex="-1">${esc(err.message)}</p>`);
+      // On a small screen the dialog is scrolled to Save, so the error at the top is off screen.
+      const shown = e.target.querySelector(".err");
+      shown.focus();
+      shown.scrollIntoView({ block: "nearest" });
       // Stale form: refresh the list behind it, so the next Edit opens at the current version.
       if (err.status === 409) await route().catch(() => {});
     }
