@@ -406,6 +406,12 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     const ok = await w.cli(["run", "--account", "colab-a", "--allow-paid", "--", "echo", "it's quoted"]);
     assert.equal(ok.code, 0);
     assert.match(ok.stdout, /it's quoted/);
+    // Output several times OUTPUT_TAIL: printed and stored tail are exactly its last 64 KiB.
+    const big = await w.cli(["run", "--account", "colab-a", "--allow-paid", "--json", "--", "seq", "1", "30000"]);
+    assert.equal(big.code, 0, big.stderr);
+    const bigTail = Array.from({ length: 30000 }, (_, i) => `${i + 1}\n`).join("").slice(-65536);
+    assert.equal(pureJson(big).output_tail, bigTail);
+    assert.equal((await w.api("GET", `/tasks/${pureJson(big).id}`, undefined, dev.key)).body.output_tail, bigTail);
 
     // Session gate: the session stopped after doctor passed (the account is still "ready"):
     // the run is refused before `colab ssh` runs, so it cannot create a runtime.
@@ -466,7 +472,8 @@ test("colab: isolated per-account profiles, session gate, exit codes, usage, can
     assert.equal(v.stdout, "");
     assert.match(v.stderr, /^\[colab\] session 'gpu' not found\./m, "the CLI's own refusal passes through");
     assert.equal(JSON.parse(v.stderr.trim().split("\n").at(-1)!).code, "NOT_FOUND");
-    assert.match(v.stderr, /stopped before the command ran; nothing ran and no runtime was created/);
+    assert.match(v.stderr, /was gone when `colab ssh` ran, after the task had started; no runtime was created, and the task is cancelled at its estimate/);
+    assert.doesNotMatch(v.stderr, /nothing ran/, "it does not claim what it cannot prove");
     assert.ok(!existsSync(join(w.tmp, "should-not-run")));
     const vt = (await w.api("GET", "/tasks")).body[0];
     assert.deepEqual([vt.state, vt.cost_cents], ["cancelled", 7]);
@@ -844,6 +851,65 @@ test("local provider: heartbeats keep a run alive past its lease; expiry, Ctrl-C
   }
 });
 
+test("supervision: bounded output tail, leftover children killed after the leader exits, SIGHUP like Ctrl-C", { skip: SKIP }, async () => {
+  const w = await world();
+  try {
+    await w.api("POST", "/accounts", { provider_id: "local", name: "here", max_concurrency: 3, repo_allowlist: ["github.com/acme/*"] });
+    await w.api("POST", "/accounts", { provider_id: "ssh", name: "box", max_concurrency: 3, config: { host: "box", workdir: w.remoteDir }, repo_allowlist: ["github.com/acme/*"] });
+    const dev = await w.device("supervise");
+    await w.bind(dev.device.id);
+    assert.equal((await w.cli(["login", "--url", w.base], dev.key + "\n")).code, 0);
+    assert.equal((await w.cli(["doctor", "--json"])).code, 0);
+    const active = async () => (await w.api("GET", "/resources")).body.filter((r: any) => r.state !== "released").length;
+    const stored = async (id: string) => (await w.api("GET", `/tasks/${id}`, undefined, dev.key)).body;
+
+    // ~169 KB of output, several times OUTPUT_TAIL (64 KiB): only its last 64 KiB is kept.
+    const full = Array.from({ length: 30000 }, (_, i) => `${i + 1}\n`).join("");
+    const last = full.slice(-65536);
+    assert.ok(full.length > 2 * 65536);
+    for (const account of ["here", "box"]) {
+      const j = await w.cli(["run", "--account", account, "--json", "--", "seq", "1", "30000"]);
+      assert.equal(j.code, 0, j.stderr);
+      const t = pureJson(j);
+      assert.equal(t.output_tail, last, `${account}: the printed tail is exactly the last 64 KiB`);
+      assert.equal((await stored(t.id)).output_tail, last, `${account}: the stored tail is exactly the last 64 KiB`);
+      const plain = await w.cli(["run", "--account", account, "--", "seq", "1", "30000"]);
+      assert.equal(plain.code, 0, plain.stderr);
+      assert.equal(plain.stdout, full, `${account}: the live output still streams in full`);
+    }
+
+    // The leader exits 3 while a background child it started keeps the pipes open: the CLI
+    // stops the leftover group and settles with the leader's exit code at once.
+    for (const account of ["here", "box"]) {
+      const pidfile = join(w.tmp, `leftover-${account}.pid`);
+      const t0 = Date.now();
+      const r = await w.cli(["run", "--account", account, "--json", "--", "sh", "-c", `sleep 300 & echo $! > ${pidfile}; echo leader done; exit 3`]);
+      assert.equal(r.code, 3, r.stderr);
+      assert.ok(Date.now() - t0 < 8000, `${account}: finished in ${Date.now() - t0} ms, not after the 300 s child`);
+      const t = pureJson(r);
+      assert.deepEqual([t.state, t.exit_code], ["failed", 3]);
+      assert.match(t.output_tail, /leader done/);
+      await until(() => gone(Number(readFileSync(pidfile, "utf8"))), `${account}: the leftover child to be killed`);
+      assert.equal(await active(), 0);
+    }
+
+    // SIGHUP (terminal closed) does what Ctrl-C does: stop and reap the group, cancel, exit 130.
+    const pidfile = join(w.tmp, "hup.pid");
+    const hup = w.start(["run", "--account", "here", "--json", "--", "sh", "-c", `echo $$ > ${pidfile}; exec sleep 300`]);
+    await until(() => existsSync(pidfile) && readFileSync(pidfile, "utf8").trim(), "the command to start");
+    hup.signal("SIGHUP");
+    const oh = await hup.done;
+    assert.equal(oh.code, 130, oh.stderr);
+    assert.ok(oh.ms < 5000, `exited ${oh.ms} ms after SIGHUP`);
+    const th = pureJson(oh);
+    assert.deepEqual([th.state, th.interrupted, th.cost_cents], ["cancelled", "SIGHUP", 0]);
+    await until(() => gone(Number(readFileSync(pidfile, "utf8"))), "the hung-up command to be killed");
+    assert.equal(await active(), 0);
+  } finally {
+    w.server.close();
+  }
+});
+
 test("a failed run after /start: cancel without never_ran when started, never_ran only before; cost exactly once", { skip: SKIP }, async () => {
   const w = await world();
   // curl that misbehaves only for /start: "uncertain" = the server got it but the CLI sees a
@@ -867,8 +933,23 @@ test("a failed run after /start: cancel without never_ran when started, never_ra
       w.cli(["run", "--account", "box", "--estimated-cost-cents", "50", "--request-id", rid, "--json", "--", "echo", "hi"], undefined, { PATH: `${bin}:${process.env.PATH}`, ...extra });
     const task = async (rid: string) => (await w.api("GET", `/tasks?client_request_id=${rid}`)).body[0];
 
-    // Start confirmed, then the exec fails (ssh binary missing): charged once, plain cancel.
-    const a = await go("req_n3_exec_fails", { AGENT_WS_SSH: join(w.tmp, "no-such-ssh") });
+    // The ssh binary is missing: refused before /start, released uncharged.
+    for (const [rid, missing] of [["req_n3_no_ssh", join(w.tmp, "no-such-ssh")], ["req_n3_no_ssh_on_path", "no-such-ssh-anywhere"]]) {
+      const m = await go(rid, { AGENT_WS_SSH: missing });
+      assert.equal(m.code, 1, m.stderr);
+      assert.equal(JSON.parse(m.stderr.trim().split("\n").at(-1)!).code, "NOT_FOUND");
+      assert.match(m.stderr, /not found or not executable; nothing was started or charged/);
+      const tm = await task(rid);
+      assert.deepEqual([tm.state, tm.cost_cents, tm.started_at], ["cancelled", null, null]);
+    }
+    assert.equal(await spent(), 0);
+
+    // Start confirmed, then the spawn fails for a reason the check cannot see (the file is
+    // there and executable, its interpreter is not): charged once, plain cancel.
+    const broken = join(w.tmp, "broken-ssh");
+    writeFileSync(broken, "#!/nonexistent/interpreter\n");
+    chmodSync(broken, 0o755);
+    const a = await go("req_n3_exec_fails", { AGENT_WS_SSH: broken });
     assert.equal(a.code, 1, a.stderr);
     const ta = await task("req_n3_exec_fails");
     assert.deepEqual([ta.state, ta.cost_cents, ta.started_at != null], ["cancelled", 50, true]);

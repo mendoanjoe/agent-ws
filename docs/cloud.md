@@ -92,7 +92,10 @@ the rule again before it reads the secret, so an account can never make it send 
 binding. Raw-looking values and config keys such as `api_key` are refused. Changing what
 was verified (name, `secret_ref`, config values, repo allowlist or runner device) resets
 the account to `unverified`; saving the Edit form with only priority, caps, spend, limits
-or enabled changed keeps it verified (the Worker compares values). Adding a
+or enabled changed keeps it verified (the Worker compares values). The comparison and
+the reset are one compare-and-set on a settings version, and a verify or `agent-ws doctor`
+result is saved only if the settings it checked are still current, so a check that
+finishes after an Edit never marks the new settings ready. Adding a
 new key needs `sv push cf` (a secret update), not a code deploy.
 
 The device key reaches `curl` on file descriptor 3 and a request body on stdin, so neither
@@ -160,7 +163,12 @@ key are not affected.
   reported cost is charged even above the estimate, so spend can overrun the cap by that
   difference; pick estimates as upper bounds.
 - A local-runner task is **started** (`POST /tasks/:id/start`, sets `started_at`) right
-  before the command is spawned, after every gate (Colab session, binary, ssh). Before
+  before the command is spawned, after every gate (Colab session, binary, ssh). The binary
+  gate resolves the program the way the spawn does (a path as given, else the first
+  executable regular file on `PATH`); a missing or non-executable binary is refused
+  before the start, uncharged. A spawn that still fails after the start (the file was
+  removed after the check, a broken `#!` interpreter, an exec error the check cannot
+  see) is charged the estimate like any started run. Before
   that, cancel, Ctrl-C, a failed gate and lease expiry release the reservation
   **without charging**. After it, cancel (CLI, dashboard or owner), Ctrl-C and lease
   expiry charge the estimate once, atomically. The runner may say `never_ran` on cancel
@@ -176,17 +184,24 @@ key are not affected.
 - Cancel (`agent-ws cancel ID`, `agent-ws cancel --request-id ID` or the dashboard) frees
   the slot; a running ssh/colab command sees it within ~2 s and is killed (`run` exits
   130); a late result is rejected (`CANCELLED`).
-- Ctrl-C or SIGTERM during `agent-ws run` (also while `POST /tasks` is in flight) stops the
+- Ctrl-C, SIGTERM or SIGHUP (terminal closed) during `agent-ws run` (also while `POST /tasks` is in flight) stops the
   command's whole local process group (TERM, then KILL after 2 s), cancels the task (10 s
   HTTP limit; uncharged if the command had not started) and exits 130; with `--json`
   stdout is the task plus `interrupted` and `note`. If the API cannot be reached it says
-  so: run `agent-ws cancel ID` later, or the lease expires the task.
+  so: run `agent-ws cancel ID` later, or the lease expires the task. SIGKILL cannot be
+  handled: the command keeps running unsupervised (no heartbeats, no cancel, nothing
+  stops it) until the lease fails the task, charged its estimate if it had started.
+- When the command's leader exits, whatever it left running in its process group (a
+  `server &`) gets TERM, then KILL after 2 s, so `run` returns at once with the
+  leader's exit code. A child that left the group (`setsid`, `nohup` + its own group)
+  is not tracked.
 
 ## CLI output
 
 `agent-ws run --json` prints exactly one JSON document on stdout (the task), so
 `agent-ws run --json -- cmd | jq .` works; the command's own output goes to stderr and
-is also in `output_tail`. Errors print `{ok:false, code, error}` on stderr with exit 1.
+is also in `output_tail`. `run` streams the output live and keeps only its last 64 KiB
+in memory; that tail is what `output_tail` stores and `--json` prints. Errors print `{ok:false, code, error}` on stderr with exit 1.
 
 ## Troubleshooting
 

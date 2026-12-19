@@ -351,7 +351,7 @@ fn map_code(code: &str, status: u16) -> ErrorCode {
         }
         "PROVIDER_UNREACHABLE" => ErrorCode::Unavailable,
         "NOT_FOUND" => ErrorCode::NotFound,
-        "CONFLICT" | "CANCELLED" => ErrorCode::Conflict,
+        "CONFLICT" | "CANCELLED" | "ALREADY_STARTED" => ErrorCode::Conflict,
         "INVALID_INPUT" | "UNSUPPORTED" => ErrorCode::InvalidInput,
         _ if status >= 500 => ErrorCode::Unavailable,
         _ => ErrorCode::Internal,

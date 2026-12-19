@@ -428,7 +428,7 @@ fn heartbeat_every() -> std::time::Duration {
         )
 }
 
-/// The signal that interrupted `run` (SIGINT/SIGTERM), 0 if none.
+/// The signal that interrupted `run` (SIGINT/SIGTERM/SIGHUP), 0 if none.
 static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 extern "C" fn on_interrupt(sig: libc::c_int) {
@@ -440,30 +440,28 @@ fn interrupted() -> bool {
     INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) != 0
 }
 
-/// While alive, Ctrl-C and SIGTERM set [`INTERRUPTED`] instead of killing agent-ws,
+/// The signals [`InterruptGuard`] handles. SIGHUP: the terminal or ssh session closed (it goes
+/// to agent-ws's group, not the command's). SIGKILL cannot be handled (see docs/cloud.md).
+const GUARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// While alive, Ctrl-C, SIGTERM and SIGHUP set [`INTERRUPTED`] instead of killing agent-ws,
 /// so it can stop the command, release the reservation and exit 130.
-struct InterruptGuard([libc::sighandler_t; 2]);
+struct InterruptGuard([libc::sighandler_t; 3]);
 
 impl InterruptGuard {
     fn new() -> Self {
         INTERRUPTED.store(0, std::sync::atomic::Ordering::SeqCst);
         let h = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // SAFETY: installs a handler that only stores to an atomic.
-        unsafe {
-            Self([
-                libc::signal(libc::SIGINT, h),
-                libc::signal(libc::SIGTERM, h),
-            ])
-        }
+        Self(GUARDED.map(|sig| unsafe { libc::signal(sig, h) }))
     }
 }
 
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
-        // SAFETY: restores the handlers saved in `new`.
-        unsafe {
-            libc::signal(libc::SIGINT, self.0[0]);
-            libc::signal(libc::SIGTERM, self.0[1]);
+        for (sig, old) in GUARDED.iter().zip(self.0) {
+            // SAFETY: restores the handlers saved in `new`.
+            unsafe { libc::signal(*sig, old) };
         }
     }
 }
@@ -536,6 +534,7 @@ fn supervise(
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = cmd.spawn().with_context(|| format!("run {what}"))?;
+    let pg = -(child.id() as libc::pid_t);
     let captured = Arc::new(Mutex::new(Vec::new()));
     let pump = |mut src: Box<dyn Read + Send>, to_stdout: bool| {
         let captured = captured.clone();
@@ -551,7 +550,7 @@ fn supervise(
                     std::io::stderr().write_all(&buf[..n])
                 };
                 if let Ok(mut c) = captured.lock() {
-                    c.extend_from_slice(&buf[..n]);
+                    keep_tail(&mut c, &buf[..n], cloud::OUTPUT_TAIL as usize);
                 }
             }
         })
@@ -610,18 +609,51 @@ fn supervise(
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    // A stopped group's escaped children (setsid) could still hold the pipes: don't wait on them.
     if ended == Ended::Ran {
-        for p in pumps {
-            let _ = p.join();
+        // The command (the group leader) exited. Whatever it left in its group (`server &`)
+        // would hold the pipes open with no heartbeat: end the group (TERM, KILL after 2 s),
+        // then give the pumps a moment to drain. Escaped children (setsid) are not waited on.
+        end_group(pg);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while pumps.iter().any(|p| !p.is_finished()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    let text = String::from_utf8_lossy(&captured.lock().map(|c| c.clone()).unwrap_or_default())
-        .into_owned();
-    Ok((code, text, ended))
+    let mut bytes = captured.lock().map(|c| c.clone()).unwrap_or_default();
+    keep_tail(&mut bytes, &[], cloud::OUTPUT_TAIL as usize);
+    Ok((code, String::from_utf8_lossy(&bytes).into_owned(), ended))
+}
+
+/// Appends `data` to `buf`, keeping at most the last `max` bytes once trimmed. Trims in
+/// chunks (when `buf` passes 2 × `max`), so memory stays under 2 × `max` + one read, however
+/// much a command prints; a final call with no data cuts it to exactly the last `max`.
+fn keep_tail(buf: &mut Vec<u8>, data: &[u8], max: usize) {
+    buf.extend_from_slice(data);
+    if buf.len() > 2 * max || (data.is_empty() && buf.len() > max) {
+        buf.drain(..buf.len() - max);
+    }
+}
+
+/// Ends what is left of a process group whose leader already exited and was reaped:
+/// SIGTERM, then SIGKILL if anything is still there after 2 s. Nothing left: a no-op.
+fn end_group(pg: libc::pid_t) {
+    // SAFETY: signals only the process group created for the command (kill(pg, 0) probes it).
+    unsafe {
+        if libc::kill(pg, libc::SIGTERM) != 0 {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            if libc::kill(pg, 0) != 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        libc::kill(pg, libc::SIGKILL);
+    }
 }
 
 /// The Colab account's existing session, checked with `colab sessions` in its own
@@ -666,12 +698,19 @@ fn colab_target(account: &Value) -> Result<(std::path::PathBuf, String)> {
 }
 
 /// Tells the API the command starts now, after every pre-flight check passed (from here a
-/// cancel or lease expiry charges the estimate). False: a Ctrl-C/SIGTERM came after the
-/// reservation, so nothing is started and the caller cancels it uncharged.
-fn begin(s: &Session, id: &str, started: &std::cell::Cell<bool>) -> Result<bool> {
+/// cancel or lease expiry charges the estimate), the last one being that `cmd`'s program
+/// resolves. False: a Ctrl-C/SIGTERM came after the reservation, so nothing is started and
+/// the caller cancels it uncharged.
+fn begin(
+    s: &Session,
+    id: &str,
+    started: &std::cell::Cell<bool>,
+    cmd: &std::process::Command,
+) -> Result<bool> {
     if interrupted() {
         return Ok(false);
     }
+    resolve_program(cmd)?;
     cloud::call_within(
         s,
         "POST",
@@ -682,6 +721,41 @@ fn begin(s: &Session, id: &str, started: &std::cell::Cell<bool>) -> Result<bool>
     .context("start the task")?;
     started.set(true);
     Ok(true)
+}
+
+/// The file `cmd` will execute, found the way spawning finds it: a program with a `/` as
+/// given, otherwise the first executable regular file on PATH (`cmd`'s own PATH if it sets
+/// one). Checked before /start so a missing ssh/colab/command binary is refused uncharged.
+/// shortcut: a file removed or broken (bad #! interpreter) after this check still fails
+/// at spawn, after start; that is charged, and docs/cloud.md says so.
+fn resolve_program(cmd: &std::process::Command) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let prog = std::path::Path::new(cmd.get_program());
+    let runnable = |p: &std::path::Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let found = if prog.as_os_str().as_encoded_bytes().contains(&b'/') {
+        runnable(prog).then(|| prog.to_path_buf())
+    } else {
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|d| d.join(prog))
+            .find(|p| runnable(p))
+    };
+    found.ok_or_else(|| {
+        coded_err(
+            ErrorCode::NotFound,
+            format!(
+                "{} not found or not executable; nothing was started or charged",
+                prog.display()
+            ),
+        )
+    })
 }
 
 /// Runs the command for a local-runner task; returns (exit code, output, how it ended).
@@ -709,7 +783,7 @@ fn execute(
                 ..Default::default()
             })?;
             let cmd = repo.command(ws, command)?;
-            if !begin(s, id, started)? {
+            if !begin(s, id, started, &cmd)? {
                 return not_started();
             }
             // Supervised like ssh/colab: heartbeats keep the 15 min lease alive for as long
@@ -724,27 +798,27 @@ fn execute(
                 cloud::shell_join(command)
             );
             let cmd = cloud::ssh(&cfg("host"), &["-o", "BatchMode=yes"], &remote)?;
-            if !begin(s, id, started)? {
+            if !begin(s, id, started, &cmd)? {
                 return not_started();
             }
             supervise(cmd, "ssh", s, id)
         }
         "colab" => {
             let (dir, session) = colab_target(account)?;
-            if !begin(s, id, started)? {
-                return not_started();
-            }
             // One argument after `--` is a remote shell line (Colab CLI README), so quote argv into it.
             // Always with `-- CMD` (never interactive or --proxy-mode): that path only
             // resolves an existing session and exits 2 when it is gone; it never creates one.
             let mut cmd = colab::command(&dir, &["ssh", "-s", &session, "--"]);
             cmd.arg(cloud::shell_join(command));
+            if !begin(s, id, started, &cmd)? {
+                return not_started();
+            }
             let (code, text, ended) = supervise(cmd, "colab ssh", s, id)?;
             if ended == Ended::Ran && colab::vanished(code, &text, &session) {
                 return Err(coded_err(
                     ErrorCode::NotFound,
                     format!(
-                        "Colab session {session:?} stopped before the command ran; nothing ran and no runtime was created"
+                        "Colab session {session:?} was gone when `colab ssh` ran, after the task had started; no runtime was created, and the task is cancelled at its estimate (the server recorded the start, so agent-ws cannot prove the command never ran)"
                     ),
                 ));
             }
@@ -760,6 +834,7 @@ fn execute(
 fn signal_name() -> &'static str {
     match INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
         libc::SIGTERM => "SIGTERM",
+        libc::SIGHUP => "SIGHUP",
         _ => "Ctrl-C",
     }
 }
@@ -853,15 +928,16 @@ fn report_interrupt(s: &Session, id: &str, started: bool, json: bool) -> Result<
 }
 
 /// What to say about a managed task the API answered with before it ended (a replayed request).
-/// `running`: the provider has the command; it settles when that returns. `reserved`: the
-/// request that made it was cut off before the command was handed over, so it never runs.
+/// `running`: the provider has the command; it settles when that returns. `reserved`: not
+/// handed to the provider yet; either the request that made it is about to (it may still
+/// run), or it was cut off and never will. A cancel now wins either way, uncharged.
 fn managed_note(state: &str, id: &str, request_id: &str) -> Option<String> {
     match state {
         "running" => Some(format!(
             "task {id} (request {request_id}) is still running at the provider and cannot be cancelled; check it again with the same --request-id, it settles when the provider returns"
         )),
         "reserved" => Some(format!(
-            "task {id} (request {request_id}) was reserved but never handed to the provider, and will not run: free its slot with `agent-ws cancel --request-id {request_id}` (uncharged), or its lease expires it uncharged"
+            "task {id} (request {request_id}) is reserved but not yet handed to the provider: the original request may still start it, or it was cut off and never will; check again with the same --request-id, or stop it with `agent-ws cancel --request-id {request_id}` (uncharged while it is still reserved), otherwise its lease expires it uncharged"
         )),
         _ => None,
     }
@@ -882,20 +958,32 @@ fn release_body(started: bool) -> Value {
 /// charged once). Otherwise `never_ran` (uncharged); if the server answers 409 because it
 /// did record the start (the /start answer was lost), a plain cancel settles it, charged.
 /// A task that already ended answers 409 twice and nothing changes. Says what was charged,
-/// on stderr, unless `json` (there stderr carries only the error document).
-fn release_after_error(s: &Session, id: &str, started: bool, json: bool) {
+/// or how to release it if the API could not be reached, on stderr, unless `json` (there
+/// stderr carries only the error document).
+fn release_after_error(s: &Session, id: &str, request_id: &str, started: bool, json: bool) {
     let cancel = |body: Value| {
         cloud::call_within(s, "POST", &format!("/tasks/{id}/cancel"), Some(&body), 10)
     };
     let mut done = cancel(release_body(started));
-    if !started
-        && matches!(&done, Err(e) if agent_ws::error_code(e) == ErrorCode::Conflict && format!("{e:#}").contains("never_ran is refused"))
-    {
+    if !started && matches!(&done, Err(e) if refused_as_started(e)) {
         done = cancel(release_body(true));
     }
-    if let (Ok(t), false) = (&done, json) {
-        eprintln!("agent-ws: task {id}: {}", cancel_note(t));
+    if json {
+        return;
     }
+    match &done {
+        Ok(t) => eprintln!("agent-ws: task {id}: {}", cancel_note(t)),
+        // 409: it already ended (settled once by the server); nothing to release.
+        Err(e) if agent_ws::error_code(e) == ErrorCode::Conflict => {}
+        Err(e) => eprintln!(
+            "agent-ws: task {id} could not be released ({e:#}); run `agent-ws cancel {id}` (or `agent-ws cancel --request-id {request_id}`) once the API is reachable, otherwise its lease expires it"
+        ),
+    }
+}
+
+/// The server's machine-readable "the start was recorded, never_ran refused" answer.
+fn refused_as_started(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("ALREADY_STARTED:")
 }
 
 pub fn run(json: bool, o: RunOpts) -> Result<i32> {
@@ -1009,7 +1097,7 @@ pub fn run(json: bool, o: RunOpts) -> Result<i32> {
             }
             Ok((c, out, Ended::Ran)) => (c, out),
             Err(e) => {
-                release_after_error(&s, &id, started.get(), json);
+                release_after_error(&s, &id, &request_id, started.get(), json);
                 return Err(e);
             }
         };
@@ -1136,10 +1224,66 @@ mod tests {
         );
         let reserved = managed_note("reserved", "tsk_1", "req_abcdefgh").unwrap();
         assert!(
-            reserved.contains("never handed to the provider")
+            reserved.contains("not yet handed to the provider")
+                && reserved.contains("may still start it")
                 && reserved.contains("agent-ws cancel --request-id req_abcdefgh")
         );
-        assert!(!reserved.contains("still running"));
+        assert!(!reserved.contains("will not run") && !reserved.contains("still running"));
         assert_eq!(managed_note("succeeded", "tsk_1", "req_abcdefgh"), None);
+    }
+
+    #[test]
+    fn the_output_tail_stays_bounded_and_exact() {
+        let max = 10;
+        let mut buf = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..1000u32 {
+            let chunk = format!("{i},");
+            all.extend_from_slice(chunk.as_bytes());
+            keep_tail(&mut buf, chunk.as_bytes(), max);
+            assert!(buf.len() <= 2 * max + chunk.len(), "bounded while running");
+        }
+        keep_tail(&mut buf, &[], max);
+        assert_eq!(buf, all[all.len() - max..]);
+        // Short output is kept whole; one read larger than the limit still ends exact.
+        let mut short = Vec::new();
+        keep_tail(&mut short, b"abc", max);
+        keep_tail(&mut short, &[], max);
+        assert_eq!(short, b"abc");
+        let mut big = Vec::new();
+        keep_tail(&mut big, &[7u8; 100], max);
+        keep_tail(&mut big, &[], max);
+        assert_eq!(big, vec![7u8; max]);
+    }
+
+    #[test]
+    fn programs_resolve_like_spawn_does() {
+        let sh = std::process::Command::new("sh");
+        assert!(resolve_program(&sh).is_ok(), "found on PATH");
+        let mut own_path = std::process::Command::new("sh");
+        own_path.env("PATH", "/nonexistent-dir");
+        assert!(
+            resolve_program(&own_path).is_err(),
+            "the command's own PATH wins"
+        );
+        assert!(resolve_program(&std::process::Command::new("/bin/sh")).is_ok());
+        let missing = resolve_program(&std::process::Command::new("/no/such/ssh")).unwrap_err();
+        assert_eq!(agent_ws::error_code(&missing), ErrorCode::NotFound);
+        assert!(format!("{missing:#}").contains("nothing was started or charged"));
+        // A directory or a non-executable file is not a program.
+        assert!(resolve_program(&std::process::Command::new("/tmp")).is_err());
+        let f = std::env::temp_dir().join(format!("aws-noexec-{}", std::process::id()));
+        std::fs::write(&f, "#!/bin/sh\n").unwrap();
+        assert!(resolve_program(&std::process::Command::new(&f)).is_err());
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn the_started_refusal_is_read_from_its_code() {
+        let e = |msg: &str| coded_err(ErrorCode::Conflict, msg.to_string());
+        assert!(refused_as_started(&e("ALREADY_STARTED: any wording")));
+        assert!(!refused_as_started(&e(
+            "CONFLICT: task is already cancelled"
+        )));
     }
 }
