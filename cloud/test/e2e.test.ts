@@ -906,14 +906,16 @@ test("supervision: bounded output tail, leftover children killed after the leade
     await until(() => gone(Number(readFileSync(pidfile, "utf8"))), "the hung-up command to be killed");
     assert.equal(await active(), 0);
 
-    // SIGHUP already ignored (nohup, trap '' HUP) stays ignored: the terminal closing does
-    // not stop the run; it finishes and settles with the command's own exit code.
+    // A signal already ignored (nohup, trap '' HUP/INT/TERM) stays ignored: it does not
+    // stop the run; it finishes and settles with the command's own exit code.
     const args = (tag: string) => ["run", "--account", "here", "--json", "--", "sh", "-c", `echo $$ > ${join(w.tmp, tag)}; sleep 2; echo finished-${tag}; exit 4`];
-    const protectedRuns: [string, string, string[]][] = [
-      ["nohup", "nohup", [BIN, ...args("nohup.pid")]],
-      ["trap", "sh", ["-c", `trap '' HUP; exec "$0" "$@"`, BIN, ...args("trap.pid")]],
+    const protectedRuns: [string, string, string[], NodeJS.Signals][] = [
+      ["nohup", "nohup", [BIN, ...args("nohup.pid")], "SIGHUP"],
+      ["trap", "sh", ["-c", `trap '' HUP; exec "$0" "$@"`, BIN, ...args("trap.pid")], "SIGHUP"],
+      ["trapint", "sh", ["-c", `trap '' INT; exec "$0" "$@"`, BIN, ...args("trapint.pid")], "SIGINT"],
+      ["trapterm", "sh", ["-c", `trap '' TERM; exec "$0" "$@"`, BIN, ...args("trapterm.pid")], "SIGTERM"],
     ];
-    for (const [tag, cmd, argv] of protectedRuns) {
+    for (const [tag, cmd, argv, sig] of protectedRuns) {
       const p = spawn(cmd, argv, { cwd: w.repo, env: { ...process.env, ...w.env } });
       let stdout = "";
       let stderr = "";
@@ -922,7 +924,7 @@ test("supervision: bounded output tail, leftover children killed after the leade
       p.stdin.end();
       const code = new Promise<number>((ok) => p.on("close", (c) => ok(c ?? -1)));
       await until(() => existsSync(join(w.tmp, `${tag}.pid`)), `${tag}: the command to start`);
-      p.kill("SIGHUP"); // what the shell does to its jobs when the terminal closes
+      p.kill(sig); // e.g. SIGHUP: what the shell does to its jobs when the terminal closes
       assert.equal(await code, 4, `${tag}: ${stderr}`);
       const t = pureJson({ code: 4, stdout, stderr });
       assert.deepEqual([t.state, t.exit_code, t.interrupted], ["failed", 4, undefined], tag);

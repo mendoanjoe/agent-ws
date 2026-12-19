@@ -1,4 +1,4 @@
-import type { Account, AccountStatus } from "../../contracts/v1/api.ts";
+import type { Account, AccountStatus, VerifyResult } from "../../contracts/v1/api.ts";
 import type { Principal } from "./auth.ts";
 import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
 import { ADAPTERS } from "./providers/index.ts";
@@ -30,6 +30,7 @@ export function toAccount(r: Record<string, unknown>): Account {
     repo_allowlist: JSON.parse(r.repo_allowlist as string),
     verified_at: (r.verified_at as number) ?? null,
     created_at: r.created_at as number,
+    settings_version: r.settings_version as number,
   };
 }
 
@@ -140,21 +141,28 @@ const VERIFIED_AS: Record<string, (v: unknown) => string> = {
 
 export async function updateAccount(c: Ctx, id: string): Promise<Response> {
   const a = await getAccount(c, id);
-  const f = fields(await body(c.req), adapterFor(a.provider_id));
+  const b = await body(c.req);
+  const f = fields(b, adapterFor(a.provider_id));
+  // The version the Edit form was opened at: a save from a stale form is refused, never
+  // written over a change made since. Omitted (CLI, toggles): last write wins.
+  const expected = b.settings_version == null ? null : int(b.settings_version, "settings_version");
   await checkRunnerDevice(c, f);
   // A change to what was verified (identity, target, credentials, repos, who checks it)
   // invalidates the verification. Caps, spend, priority, limits and enabled do not: the
   // dashboard always sends every field, so compare values, not presence.
-  // Compare-and-set on settings_version: every change to a verified column bumps it, so
-  // an UPDATE that still finds the version it compared against wrote over exactly the
-  // values it compared; otherwise a concurrent PATCH won and we compare again.
+  // Compare-and-set on settings_version: every PATCH bumps it, so an UPDATE that still
+  // finds the version it compared against wrote over exactly the values it compared;
+  // otherwise a concurrent PATCH won and we compare again.
   for (let attempt = 0; Object.keys(f).length && attempt < 5; attempt++) {
     const old = await c.env.DB.prepare("SELECT name, secret_ref, config, repo_allowlist, runner_device_id, settings_version FROM accounts WHERE id = ?")
       .bind(id)
       .first<Record<string, unknown>>();
     if (!old) return fail(404, "NOT_FOUND", "no account with that id");
+    if (expected != null && Number(old.settings_version) !== expected)
+      fail(409, "CONFLICT", "this account was changed since the form was opened; close it and edit again");
     const changed = Object.keys(VERIFIED_AS).some((k) => k in f && VERIFIED_AS[k](f[k]) !== VERIFIED_AS[k](old[k]));
-    const set = changed ? { ...f, status: "unverified", status_detail: "settings changed; verify again", verified_at: null, settings_version: Number(old.settings_version) + 1 } : f;
+    const bump = { settings_version: Number(old.settings_version) + 1 };
+    const set = changed ? { ...f, status: "unverified", status_detail: "settings changed; verify again", verified_at: null, ...bump } : { ...f, ...bump };
     const keys = Object.keys(set);
     const r = await c.env.DB.prepare(`UPDATE accounts SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ? AND settings_version = ?`)
       .bind(...Object.values(set), id, old.settings_version)
@@ -182,12 +190,13 @@ async function settingsVersion(c: Ctx, id: string): Promise<number> {
   return r?.settings_version ?? -1;
 }
 
-/** Saves a result only if the settings it checked are still current; a stale one is dropped. */
-async function saveVerification(c: Ctx, id: string, version: number, v: Verification): Promise<Account> {
-  await c.env.DB.prepare("UPDATE accounts SET status = ?, status_detail = ?, balance_cents = ?, verified_at = ? WHERE id = ? AND settings_version = ?")
+/** Saves a result only if the settings it checked are still current; a stale one is dropped
+ *  (`saved: false`: the settings changed during the check, so verify again). */
+async function saveVerification(c: Ctx, id: string, version: number, v: Verification): Promise<VerifyResult> {
+  const r = await c.env.DB.prepare("UPDATE accounts SET status = ?, status_detail = ?, balance_cents = ?, verified_at = ? WHERE id = ? AND settings_version = ?")
     .bind(v.status, v.detail, v.balance_cents, v.status === "ready" ? c.now : null, id, version)
     .run();
-  return getAccount(c, id);
+  return { ...(await getAccount(c, id)), saved: r.meta.changes === 1 };
 }
 
 /** Verify / reconnect. Managed adapters call the provider; local-runner ones say how to check on the device. */

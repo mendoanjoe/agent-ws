@@ -61,14 +61,25 @@ function restoreFocus(key) {
 const act = (fn) => async (e) => {
   e?.preventDefault?.();
   const focusKey = e?.currentTarget?.dataset?.focusKey; // read now: currentTarget is gone after an await
+  const before = document.activeElement;
+  // Where focus goes after the re-render: back to the trigger, unless the user moved it
+  // while a slow action ran; then it stays there (re-found by its key if inside #main).
+  const target = () => {
+    const at = document.activeElement;
+    if (!at || at === before || at === document.body) return focusKey;
+    return main.contains(at) ? at.dataset.focusKey : undefined;
+  };
+  let key = null;
   try {
     await fn(e);
+    key = target();
     await route();
   } catch (err) {
+    if (key === null) key = target();
     if (err.status === 401) return route();
     flash(err.message);
   }
-  if (focusKey) restoreFocus(focusKey);
+  if (key) restoreFocus(key);
 };
 
 function form(el) {
@@ -164,6 +175,8 @@ function readAccountForm(el, a = {}) {
     repo_allowlist: f.repo_allowlist.split(/[\s,]+/).filter(Boolean),
     config: Object.fromEntries(Object.entries(f).filter(([k, v]) => k.startsWith("cfg.") && v).map(([k, v]) => [k.slice(4), v])),
   };
+  // The version this form was opened at: the API refuses the save (409) if the account changed since.
+  if (a.id) out.settings_version = a.settings_version;
   if ("secret_ref" in f) out.secret_ref = f.secret_ref || null;
   // Sent only when changed: a new runner device resets the account's verification.
   if ("runner_device_id" in f && (f.runner_device_id || null) !== (a.runner_device_id ?? null)) out.runner_device_id = f.runner_device_id || null;
@@ -179,7 +192,12 @@ function readAccountForm(el, a = {}) {
 function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focusKey) {
   render(modal, tpl);
   modal.showModal();
-  modal.querySelector("#cancel")?.addEventListener("click", () => modal.close());
+  // The opener may have been re-rendered while open (a 409 refreshes the list): find it again.
+  modal.querySelector("#cancel")?.addEventListener("click", () => {
+    modal.close();
+    const at = document.activeElement;
+    if (opener && (!at || at === document.body || modal.contains(at))) restoreFocus(opener);
+  });
   modal.querySelector("form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -189,7 +207,13 @@ function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focu
       restoreFocus(opener ?? "");
     } catch (err) {
       modal.querySelector(".err")?.remove();
-      e.target.insertAdjacentHTML("afterbegin", `<p class="err" role="alert">${esc(err.message)}</p>`);
+      e.target.insertAdjacentHTML("afterbegin", `<p class="err" role="alert" tabindex="-1">${esc(err.message)}</p>`);
+      // On a small screen the dialog is scrolled to Save, so the error at the top is off screen.
+      const shown = e.target.querySelector(".err");
+      shown.focus();
+      shown.scrollIntoView({ block: "nearest" });
+      // Stale form: refresh the list behind it, so the next Edit opens at the current version.
+      if (err.status === 409) await route().catch(() => {});
     }
   });
 }
@@ -282,7 +306,8 @@ async function accountsView() {
   main.querySelectorAll("[data-verify]").forEach((b) =>
     b.addEventListener("click", act(async () => {
       const a = await api("POST", `/accounts/${b.dataset.verify}/verify`, {});
-      flash(`${a.name}: ${a.status} — ${a.status_detail}`, a.status === "ready" ? "ok" : "info");
+      if (!a.saved) flash(`${a.name}: not saved, its settings changed during the check; verify again`, "info");
+      else flash(`${a.name}: ${a.status} — ${a.status_detail}`, a.status === "ready" ? "ok" : "info");
     })),
   );
   main.querySelectorAll("[data-toggle]").forEach((b) =>
@@ -374,7 +399,7 @@ async function tasksView() {
 
 async function resourcesView() {
   const rows = await api("GET", "/resources");
-  render(main, h`<h1>Reservations</h1><p class="muted">One row per concurrency slot taken. A device's running command renews its lease (15 min) with heartbeats; a managed task's lasts 15 min. An expired lease frees the slot: uncharged if the command never started, its estimate charged if it had.</p>
+  render(main, h`<h1>Reservations</h1><p class="muted">One row per concurrency slot taken. A device's running command renews its lease (15 min) with heartbeats; a managed task's lease lasts 15 min. An expired lease frees the slot: uncharged if the command never started, its estimate charged if it had.</p>
     <table class="cards"><thead><tr><th>Account</th><th>Task</th><th>State</th><th>Reserved</th><th>Released</th></tr></thead><tbody>
     ${rows.map((r) => h`<tr><td data-label="Account">${r.provider_id}/${r.account_name}</td><td data-label="Task"><code>${r.task_id}</code></td>
       <td data-label="State">${badge(r.expired ? "expired" : r.state)}</td><td data-label="Reserved">${when(r.created_at)}</td><td data-label="Released">${when(r.released_at)}</td></tr>`)}

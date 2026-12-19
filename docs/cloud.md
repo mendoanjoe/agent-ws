@@ -97,7 +97,12 @@ the account to `unverified`; saving the Edit form with only priority, caps, spen
 or enabled changed keeps it verified (the Worker compares values). The comparison and
 the reset are one compare-and-set on a settings version, and a verify or `agent-ws doctor`
 result is saved only if the settings it checked are still current, so a check that
-finishes after an Edit never marks the new settings ready. Adding a
+finishes after an Edit never marks the new settings ready. Every save bumps that version
+(`settings_version` on the account); the Edit form sends back the one it was opened at,
+and a save from a form opened before another change is refused (`409 CONFLICT`) instead
+of writing over it. A PATCH without it (CLI, Enable/Disable) still saves. A verify or
+`runner-check` answer has `saved: false` when its result was dropped this way; the
+dashboard and `agent-ws doctor` then say it was not saved, so check again. Adding a
 new key needs `sv push cf` (a secret update), not a code deploy.
 
 The device key reaches `curl` on file descriptor 3 and a request body on stdin, so neither
@@ -198,8 +203,8 @@ key are not affected.
   so: run `agent-ws cancel ID` later, or the lease expires the task. SIGKILL cannot be
   handled: the command keeps running unsupervised (no heartbeats, no cancel, nothing
   stops it) until the lease fails the task, charged its estimate if it had started.
-  A run started with SIGHUP ignored (`nohup agent-ws run …`, or after `trap '' HUP`)
-  keeps ignoring it: it survives a closed terminal and settles normally.
+  A signal already ignored when the run starts (`nohup agent-ws run …`, `trap '' HUP INT
+  TERM`, a background job's SIGINT) stays ignored: the run survives it and settles normally.
 - When the command's leader exits, whatever it left running in its process group (a
   `server &`) gets TERM, then KILL after 2 s, so `run` returns at once with the
   leader's exit code; in plain mode it says on stderr that the background processes

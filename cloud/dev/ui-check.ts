@@ -20,8 +20,11 @@ process.env.BOAT_KEY_UICHECK = "stub-value-not-a-key";
 const outbound: string[] = [];
 // Flipped late in the run to show a Reconnect that recovers (stub answers "ready").
 let boatOk = false;
+// Set to slow one Verify down, to check focus stays where the user moved it meanwhile.
+let stubDelayMs = 0;
 const stub = (async (u: string | URL) => {
   outbound.push(String(u));
+  if (stubDelayMs) await sleep(stubDelayMs);
   return boatOk ? Response.json({ sandbox: { state: "ready" } }) : Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
 }) as typeof fetch;
 const server = await serve(0, ":memory:", stub);
@@ -154,7 +157,7 @@ try {
       if (theadShown !== null) assert.equal(theadShown, !vp.mobile, `${vp.name}/${v}: table header should be ${vp.mobile ? "hidden (card layout)" : "shown"}`);
       if (v === "resources") {
         const intro = await evaluate(`document.querySelector('main p.muted').innerText`);
-        assert.match(intro, /a managed task's lasts 15 min\./, `${vp.name}/resources: managed lease text`);
+        assert.match(intro, /a managed task's lease lasts 15 min\./, `${vp.name}/resources: managed lease text`);
         assert.doesNotMatch(intro, /hour/, `${vp.name}/resources: no stale 2-hour lease`);
         report.push(`${vp.name}/resources-lease-text: ok (managed lease 15 min)`);
       }
@@ -206,6 +209,13 @@ try {
     await sleep(400);
     assert.ok(await evaluate(`[...document.querySelectorAll('#flash .flash')].some((f) => f.innerText.startsWith('boat-revoked: error') && f.getAttribute('role') === 'status')`), "the verify result is still shown after the view re-rendered");
     assert.equal(await evaluate(`document.activeElement?.dataset.focusKey`), `verify:${boatId}`, "focus back on Reconnect");
+    // QA: a slow Verify does not pull focus back once the user has moved on (here: to Edit).
+    stubDelayMs = 600;
+    await evaluate(`document.querySelector('[data-focus-key="verify:${boatId}"]').click()`);
+    await evaluate(`document.querySelector('[data-focus-key="edit:${boatId}"]').focus()`);
+    await sleep(stubDelayMs + 800); // the Verify answers, then the view re-renders
+    stubDelayMs = 0;
+    assert.equal(await evaluate(`document.activeElement?.dataset.focusKey`), `edit:${boatId}`, "focus stays where the user moved it during a slow Verify");
     // Disable/Enable: focus stays on the (relabelled) toggle.
     const versId = await evaluate(`${row("vers-work")}.dataset.row`);
     await evaluate(`document.querySelector('[data-focus-key="toggle:${versId}"]').click()`);
@@ -257,6 +267,35 @@ try {
     await waitFor(`document.activeElement?.dataset.focusKey === 'edit:${bbId}'`);
     assert.equal(await state("buildbox-with-a-long-name"), "ready", "a priority-only save keeps it verified");
     report.push(`${vp.name}/accounts: Edit → Save keeps a verified account ready; focus back on its Edit button: ok`);
+
+    // QA: a form opened before another change is refused with a clear error, not saved over it.
+    await evaluate(`document.querySelector('[data-focus-key="edit:${bbId}"]').click()`);
+    await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+    await api("PATCH", `/accounts/${bbId}`, { priority: 170 });
+    // Submitted from the bottom of the form (scrolled to Save, as on a phone).
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '180'; f.querySelector('button:not([type])').scrollIntoView({ block: 'end' }); f.requestSubmit(); })()`);
+    await waitFor(`!!document.querySelector('#acc .err')`);
+    assert.match(await evaluate(`document.querySelector('#acc .err').innerText`), /changed since the form was opened/);
+    // QA M1: the error is focused and on screen, not left above the scrolled dialog.
+    await waitFor(`document.activeElement === document.querySelector('#acc .err')`);
+    assert.ok(
+      await evaluate(`(() => { const r = document.querySelector('#acc .err').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()`),
+      `${vp.name}: the conflict error is in view`,
+    );
+    writeFileSync(join(OUT, `${vp.name}-stale-edit-conflict.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+    assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === bbId).priority, 170, "the other change stays");
+    await evaluate(`document.querySelector('#cancel').click()`);
+    await waitFor(`!document.querySelector('#modal').open`);
+    // QA N4: the list re-rendered behind the dialog; Cancel still returns focus to the row's Edit.
+    await waitFor(`document.activeElement?.dataset.focusKey === 'edit:${bbId}'`);
+    // The list was refreshed behind the modal: Edit again opens at the current version and saves.
+    await evaluate(`document.querySelector('[data-focus-key="edit:${bbId}"]').click()`);
+    await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#acc')`);
+    assert.equal(await evaluate(`document.querySelector('#acc').priority.value`), "170");
+    await evaluate(`(() => { const f = document.querySelector('#acc'); f.priority.value = '180'; f.requestSubmit(); })()`);
+    await waitFor(`!document.querySelector('#modal').open`);
+    assert.equal((await api("GET", "/accounts")).find((a: any) => a.id === bbId).priority, 180, "the second Edit saves");
+    report.push(`${vp.name}/accounts: a stale Edit form is refused with a focused, visible conflict error; Cancel returns focus to Edit; Edit again saves: ok`);
 
     // QA N3 + N7: an action far below the fold still shows its feedback on screen, clear of the
     // sticky header; scrolled-to rows are not hidden under the header.
