@@ -23,7 +23,7 @@ export const vers: Adapter = {
       "If the key sees one computer it is used; with several, pick one in Edit → Advanced. It must be running.",
     ],
     docs_url: "https://docs.vers.sh/api-reference/computers/execute-one-bounded-process-inside-a-computer",
-    unverified: ["not yet run against a live Vers account", "whoami, computers and usage answers: shapes from the OpenAPI spec only"],
+    unverified: ["checked live on one 1 vCPU computer (key check, verify, exec); paging past 50 computers and project-restricted keys were not tried"],
   }),
   verify: (a) =>
     targetVerify(a, { field: "computer_id", url: (id) => `${API}/computers/${id}`, state: (b) => b.state, ready: ["running"], auth: "bearer" }),

@@ -13,7 +13,8 @@
 - Exec: `POST https://api.vers.sh/api/v2/computers/{computer_id}/exec` with
   `{ "command": [argv…], "timeout_secs": 300 }` → `{ exit_code, stdout, stderr }`.
 - Cost per task is not reported (`null`): the reserved `estimated_cost_cents` is charged.
-- Source: https://docs.vers.sh/ (API reference: computers, exec). Unverified: not yet run against a live account.
+- Source: https://docs.vers.sh/ (API reference: computers, exec). Checked against the live API on 2026-12-19 (PR #21): key check, whoami, usage, verify and exec
+  (`echo ok`, `sh -c …`) on a 1 vCPU computer, through a local Worker and `agent-ws run --allow-paid`.
 
 Setup: Add account, paste the API key. With one computer it is used; with several, pick one in Edit → Advanced.
 Runs need `agent-ws run --allow-paid`. Older accounts may still name a Worker secret (`secret_ref`, e.g. `VERS_KEY_WORK`).
