@@ -83,3 +83,17 @@ test("changing credentials resets verification; delete keeps history", async () 
   const free = await o.account({ provider_id: "local", name: "unused" });
   assert.equal((await o.as("DELETE", `/accounts/${free.id}`)).body.deleted, true);
 });
+
+test("the first device key makes the one Local account: ready, allowing no repo until the owner adds one", async () => {
+  const o = await ownerApp();
+  await o.device("laptop");
+  await o.device("desktop");
+  const local = (await o.as("GET", "/accounts")).body.filter((a: any) => a.provider_id === "local");
+  assert.equal(local.length, 1, "one Local account, not one per device");
+  assert.deepEqual([local[0].name, local[0].status, local[0].repo_allowlist], ["local", "ready", []]);
+  const d = await o.device("third");
+  assert.equal((await o.call("POST", "/tasks", { key: d.key, body: runReq() })).body.code, "REPO_NOT_ALLOWED", "takes no run until repos are added");
+  await o.as("PATCH", `/accounts/${local[0].id}`, { repo_allowlist: ["github.com/acme/*"] });
+  const r = await o.call("POST", "/tasks", { key: d.key, body: runReq() });
+  assert.equal(r.body.account.name, "local", "then any device runs on it, no runner check needed");
+});

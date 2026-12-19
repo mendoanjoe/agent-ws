@@ -1,6 +1,7 @@
-import { type Adapter, EXEC_TIMEOUT_S, call, execResult, manifest, shellJoin, targetVerify } from "../adapter.ts";
+import { type Adapter, EXEC_TIMEOUT_S, call, discoverWith, execResult, manifest, shellJoin, targetVerify } from "../adapter.ts";
 
 // Official OpenAPI: https://docs.boat.dev/openapi/boat-v1.yaml (server https://boat.dev/api/v1, Bearer boat_...).
+// GET /sandboxes -> {sandboxes: [{id, state}]}; GET /me -> {user: {login, email}}.
 // POST /sandboxes/{sandboxId}/commands: {command, timeoutSeconds<=600} -> {exitCode|null, stdout, stderr, timedOut, signal}.
 const API = "https://boat.dev/api/v1";
 
@@ -15,11 +16,11 @@ export const boat: Adapter = {
     config_fields: [{ key: "sandbox_id", label: "Existing Boat sandbox id, bx_... (never created for you)", required: true }],
     setup: [
       "Create a sandbox yourself (agent-ws never calls boat new) and an API key that can run commands in it.",
-      "sv set BOAT_KEY_<ACCOUNT> -e production, then sv push cf -e production.",
-      "Set secret_ref and config sandbox_id, then press Verify (state ready, idle or running).",
+      "Add account: paste the API key. The Worker checks it with Boat and stores it encrypted in D1.",
+      "If the key sees one sandbox it is used; with several, pick one in Edit → Advanced. It must be ready, idle or running.",
     ],
     docs_url: "https://docs.boat.dev/quickstart",
-    unverified: ["not yet run against a live Boat account"],
+    unverified: ["not yet run against a live Boat account", "key check, target list and identity: shapes from the OpenAPI spec only"],
   }),
   verify: (a) =>
     targetVerify(a, {
@@ -28,6 +29,14 @@ export const boat: Adapter = {
       state: (b) => (b.sandbox as Record<string, unknown> | undefined)?.state,
       ready: ["ready", "idle", "running"],
       auth: "bearer",
+    }),
+  discover: (a) =>
+    discoverWith(a, "bearer", {
+      list: `${API}/sandboxes?limit=50&state=!archived`,
+      targets: (b) => b.sandboxes,
+      who: `${API}/me`,
+      identity: (w) => [w.user?.login, w.user?.email],
+      name: (w) => w.user?.login,
     }),
   async exec(a, command) {
     const res = await call(a, `${API}/sandboxes/${encodeURIComponent(a.config.sandbox_id)}/commands`, "bearer", {

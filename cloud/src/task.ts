@@ -47,7 +47,7 @@ function blocker(a: Account, repo: string, allowPaid: boolean, est: number | nul
   if (!repoAllowed(a.repo_allowlist, repo)) return ["REPO_NOT_ALLOWED", "repo not in allowlist"];
   if (!m.capabilities.exec) return ["UNSUPPORTED", `${m.name} cannot run commands yet`];
   if (a.status !== "ready") return ["FORBIDDEN", `not ready (${a.status}): ${a.status_detail}`];
-  if (m.needs_secret && secretRefError(m, a.secret_ref)) return ["FORBIDDEN", secretRefError(m, a.secret_ref)!];
+  if (m.needs_secret && !a.api_key_last4 && secretRefError(m, a.secret_ref)) return ["FORBIDDEN", secretRefError(m, a.secret_ref)!];
   // Never fall back to a paid account on our own, even if it was named.
   if (m.paid && !allowPaid) return ["PAID_NOT_ALLOWED", "paid provider; pass allow_paid (agent-ws run --allow-paid)"];
   // Fail closed: a cap cannot hold if spend or the task's cost bound is unknown.
@@ -177,7 +177,7 @@ export async function createTask(c: Ctx, p: Principal): Promise<Response> {
 /** Runs a managed task at its provider and settles it once. Returns why the provider was down, or null. */
 async function runManaged(c: Ctx, task_id: string, a: Account, command: string[]): Promise<string | null> {
   try {
-    const r = await adapterFor(a.provider_id).exec!(accountCtx(c, a), command);
+    const r = await adapterFor(a.provider_id).exec!(await accountCtx(c, a), command);
     c.now = Date.now(); // an exec can take minutes: finish with the real time
     await settle(c, task_id, {
       state: r.exit_code === 0 ? "succeeded" : "failed",

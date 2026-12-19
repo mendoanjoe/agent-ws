@@ -131,35 +131,67 @@ async function authView() {
 
 // ---------- providers & accounts ----------
 
-/** A provider's secret_ref prefix, as the API requires it (VERS_ for vers). */
-const secretPrefix = (id) => id.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_";
+/** Google sign-in for one Colab account, run on the device (same command `agent-ws doctor` prints). */
+const COLAB_SCOPES = "openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory";
+const colabLogin = (id) => `CLOUDSDK_CONFIG=~/.agent-ws/colab/${id}/gcloud gcloud auth application-default login --scopes=${COLAB_SCOPES}`;
 
-function accountForm(m, a = {}, devices = []) {
+/** One short line per provider card. */
+function blurb(m) {
+  if (m.id === "local") return "Runs on the device that asks. Free. Made with your first device key; allow repos with Edit.";
+  if (m.id === "colab") return "Runs on your Colab session from your device, signed in with Google. Paid: runs need --allow-paid.";
+  if (m.id === "ssh") return "Runs over ssh from your device; keys never leave it.";
+  return h`Paste an API key; it is checked with ${m.name} and stored encrypted. Paid: runs need --allow-paid.`;
+}
+
+/** Repos a new account is prefilled with: what other accounts allow plus repos already run. */
+function defaultRepos(accounts, workspaces) {
+  const all = [...new Set([...accounts.filter((a) => a.enabled).flatMap((a) => a.repo_allowlist), ...workspaces.map((w) => w.repo)])];
+  const covers = (p, r) => p !== r && p.endsWith("/*") && r.startsWith(p.slice(0, -1));
+  return all.filter((r) => !all.some((p) => covers(p, r))).sort();
+}
+
+/**
+ * Add: Name (optional) plus the one thing a provider needs (API key; SSH host and directory).
+ * Everything else sits under a collapsed Advanced section with working defaults.
+ */
+function accountForm(m, a = {}, devices = [], repos = []) {
   const cfg = a.config ?? {};
-  const p = secretPrefix(m.id);
+  const isNew = !a.id;
   const active = devices.filter((d) => !d.revoked_at);
-  return h`<form id="acc" class="grid">
+  // SSH has no API to read its target from: host and directory stay up front.
+  const upFront = m.id === "ssh" ? m.config_fields : [];
+  const later = m.config_fields.filter((f) => !upFront.includes(f));
+  const targets = a.provider_info?.targets ?? [];
+  const allow = isNew ? repos : a.repo_allowlist ?? [];
+  return h`<form id="acc">
     <input type="hidden" name="provider_id" value="${m.id}">
-    <label>Name <input name="name" required maxlength="60" value="${a.name ?? ""}" placeholder="${m.id}-work"></label>
-    <label>Priority (lower first) <input name="priority" type="number" min="0" value="${a.priority ?? 100}"></label>
-    ${m.needs_secret ? h`<label>Secret name <input name="secret_ref" pattern="${p}[A-Z0-9_]{1,${64 - p.length}}" title="Starts with ${p}; uppercase letters, digits and _" value="${a.secret_ref ?? ""}" placeholder="${p}KEY_WORK">
-      <small>Must start with <code>${p}</code> (A-Z, 0-9, _), e.g. <code>${p}KEY_WORK</code>. The Worker secret's name, never the key. Set it with <code>sv set NAME -e production && sv push cf -e production</code>.</small></label>` : ""}
-    ${m.runner === "local" ? h`<label>Runner device <select name="runner_device_id">
-        <option value="">none (only the owner can mark it checked)</option>
-        ${active.map((d) => h`<option value="${d.id}" ${d.id === a.runner_device_id ? "selected" : ""}>${d.name} (${d.scopes.join(", ")})</option>`)}</select>
-      <small>The one device whose <code>agent-ws doctor</code> may report this account's readiness. Its key needs the <code>doctor</code> scope.</small></label>` : ""}
-    ${m.config_fields.map((f) => h`<label>${f.label} <input name="cfg.${f.key}" ${f.required ? "required" : ""} value="${cfg[f.key] ?? ""}"></label>`)}
-    <label>Max concurrent jobs <input name="max_concurrency" type="number" min="1" max="100" value="${a.max_concurrency ?? 1}"></label>
-    <label>Daily job limit <input name="daily_job_limit" type="number" min="1" value="${a.daily_job_limit ?? ""}" placeholder="none"></label>
-    <label>Cost cap (cents) <input name="cost_cap_cents" type="number" min="0" value="${a.cost_cap_cents ?? ""}" placeholder="none"></label>
-    ${a.id ? h`<fieldset class="wide" data-spend-baseline><legend>Tracked spend: ${money(a.spent_cents)}</legend>
-      ${a.cost_cap_cents != null && a.spent_cents == null ? h`<p class="warn">The cap is set but spend is unknown, so every run is refused (COST_UNKNOWN). Set a baseline to start tracking.</p>` : ""}
-      <label>New baseline (cents) <input name="spent_baseline" type="number" min="0" placeholder="leave empty to keep"></label>
-      <label class="check"><input type="checkbox" name="confirm_baseline"> I confirm this replaces the tracked spend (e.g. what the provider shows as spent this period)</label>
-    </fieldset>` : ""}
-    <label class="wide">Repo allowlist, one per line (empty allows nothing)
-      <textarea name="repo_allowlist" rows="3" placeholder="github.com/acme/web&#10;github.com/acme/*">${(a.repo_allowlist ?? []).join("\n")}</textarea></label>
-    <div class="wide row"><button>${a.id ? "Save" : "Add account"}</button><button type="button" class="secondary" id="cancel">Cancel</button></div>
+    <label>Name${isNew ? " (optional)" : ""} <input name="name" ${isNew ? "" : "required"} maxlength="60" value="${a.name ?? ""}" placeholder="${m.needs_secret ? `from your ${m.name} account, else ${m.id}` : m.id}"></label>
+    ${m.needs_secret ? h`<label>API key <input name="api_key" type="password" autocomplete="off" spellcheck="false" ${isNew ? "required" : ""} placeholder="${a.api_key_last4 ? `…${a.api_key_last4} (leave empty to keep)` : ""}">
+      <small>${a.secret_ref && !a.api_key_last4 ? h`Now read from the Worker secret <code>${a.secret_ref}</code>. Paste a key to store it here instead. ` : ""}Checked with ${m.name} on save, stored encrypted, never shown again.</small></label>` : ""}
+    ${m.id === "colab" && isNew ? h`<p class="muted">After you save, you get the one command that signs this account in with Google on your device.</p>` : ""}
+    ${upFront.map((f) => h`<label>${f.label} <input name="cfg.${f.key}" ${f.required ? "required" : ""} value="${cfg[f.key] ?? ""}"></label>`)}
+    <details class="advanced" ${a.cost_cap_cents != null && a.spent_cents == null ? "open" : ""}><summary>Advanced: ${allow.length ? `${allow.length} repo${allow.length > 1 ? "s" : ""} allowed` : "no repos allowed yet"}</summary>
+      <div class="grid">
+      ${later.map((f) => h`<label>${f.label}${m.needs_secret && isNew ? " (default: the only one your key sees)" : ""} <input name="cfg.${f.key}" list="targets-${m.id}" value="${cfg[f.key] ?? ""}"></label>`)}
+      ${targets.length ? h`<datalist id="targets-${m.id}">${targets.map((t) => h`<option value="${t.id}">${t.state}</option>`)}</datalist>` : ""}
+      ${m.runner === "local" && m.id !== "local" ? h`<label>Runner device <select name="runner_device_id">
+          <option value="">none (only the owner can mark it checked)</option>
+          ${active.map((d) => h`<option value="${d.id}" ${d.id === a.runner_device_id ? "selected" : ""}>${d.name} (${d.scopes.join(", ")})</option>`)}</select>
+        <small>The one device whose <code>agent-ws doctor</code> may report this account's readiness. Its key needs the <code>doctor</code> scope.</small></label>` : ""}
+      <label>Priority (lower first) <input name="priority" type="number" min="0" value="${a.priority ?? 100}"></label>
+      <label>Max concurrent jobs <input name="max_concurrency" type="number" min="1" max="100" value="${a.max_concurrency ?? 1}"></label>
+      <label>Daily job limit <input name="daily_job_limit" type="number" min="1" value="${a.daily_job_limit ?? ""}" placeholder="none"></label>
+      <label>Cost cap (cents) <input name="cost_cap_cents" type="number" min="0" value="${a.cost_cap_cents ?? ""}" placeholder="none"></label>
+      ${a.id ? h`<fieldset class="wide" data-spend-baseline><legend>Tracked spend: ${money(a.spent_cents)}</legend>
+        ${a.cost_cap_cents != null && a.spent_cents == null ? h`<p class="warn">The cap is set but spend is unknown, so every run is refused (COST_UNKNOWN). Set a baseline to start tracking.</p>` : ""}
+        <label>New baseline (cents) <input name="spent_baseline" type="number" min="0" placeholder="leave empty to keep"></label>
+        <label class="check"><input type="checkbox" name="confirm_baseline"> I confirm this replaces the tracked spend (e.g. what the provider shows as spent this period)</label>
+      </fieldset>` : ""}
+      <label class="wide">Repo allowlist, one per line (empty allows nothing)${isNew && allow.length ? ". Prefilled with the repos your other accounts allow or you already ran" : ""}
+        <textarea name="repo_allowlist" rows="3" placeholder="github.com/acme/web&#10;github.com/acme/*">${allow.join("\n")}</textarea></label>
+      </div>
+    </details>
+    <div class="row"><button>${a.id ? "Save" : "Add account"}</button><button type="button" class="secondary" id="cancel">Cancel</button></div>
   </form>`;
 }
 
@@ -167,7 +199,6 @@ function readAccountForm(el, a = {}) {
   const f = form(el);
   const num = (k) => (f[k] === "" || f[k] == null ? null : Number(f[k]));
   const out = {
-    name: f.name,
     priority: num("priority"),
     max_concurrency: num("max_concurrency"),
     daily_job_limit: num("daily_job_limit"),
@@ -177,7 +208,10 @@ function readAccountForm(el, a = {}) {
   };
   // The version this form was opened at: the API refuses the save (409) if the account changed since.
   if (a.id) out.settings_version = a.settings_version;
-  if ("secret_ref" in f) out.secret_ref = f.secret_ref || null;
+  // Empty on Add: the Worker names it from the provider account (or the provider id).
+  if (f.name) out.name = f.name;
+  // Write-only; sent only when typed, so Edit keeps the stored key.
+  if (f.api_key) out.api_key = f.api_key;
   // Sent only when changed: a new runner device resets the account's verification.
   if ("runner_device_id" in f && (f.runner_device_id || null) !== (a.runner_device_id ?? null)) out.runner_device_id = f.runner_device_id || null;
   // Spend is never zeroed on its own (unknown stays unknown); a baseline is an explicit, confirmed act.
@@ -188,7 +222,10 @@ function readAccountForm(el, a = {}) {
   return out;
 }
 
-/** `opener`: focus key of the control that opened it (a row's Edit); focus returns there after Save's re-render. */
+/**
+ * `opener`: focus key of the control that opened it (a row's Edit); focus returns there after Save's re-render.
+ * `onSubmit` may return a template: it replaces the form (a next step) instead of closing the dialog.
+ */
 function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focusKey) {
   render(modal, tpl);
   modal.showModal();
@@ -201,7 +238,14 @@ function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focu
   modal.querySelector("form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      await onSubmit(e.target);
+      const next = await onSubmit(e.target);
+      if (next?.[RAW]) {
+        render(modal, next);
+        modal.querySelector("#cancel")?.addEventListener("click", () => modal.close());
+        modal.querySelector("#cancel")?.focus();
+        await route();
+        return;
+      }
       modal.close();
       await route();
       restoreFocus(opener ?? "");
@@ -218,21 +262,10 @@ function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focu
   });
 }
 
-/** What an account of this provider needs before it can run anything. */
-function requirements(m) {
-  const target = m.config_fields.filter((f) => f.required);
-  return h`<ul class="reqs" data-reqs="${m.id}">
-    <li><strong>Runs:</strong> ${m.runner === "managed" ? "Worker calls the provider's HTTP API" : h`local runner: <code>agent-ws run</code> on your device`}</li>
-    <li><strong>Target:</strong> ${target.length ? h`${target.map((f, i) => h`${i ? ", " : ""}<code>${f.key}</code>`)} (an existing one; agent-ws never creates it)` : "this device's repository"}</li>
-    <li><strong>Needs:</strong> ${m.needs_secret ? h`Worker secret named by <em>Secret name</em> (<code>sv push cf</code>); the key never enters D1` : m.id === "colab" ? h`Colab CLI on the device; profile <code>~/.agent-ws/colab/&lt;account-id&gt;/</code>, token <code>…/gcloud/application_default_credentials.json</code>` : m.id === "ssh" ? h`<code>ssh -o BatchMode=yes</code> to the host from the device` : "git and agent-ws on the device"}</li>
-    <li><strong>Cost:</strong> ${m.cost_model === "free" ? "no provider bill (counted as $0)" : m.paid ? h`paid: needs <code>--allow-paid</code>; with a cap, each run reserves <code>--estimated-cost-cents</code> (≥1) and is refused without it. The cap gates estimates, not what the provider actually bills` : h`not reported (spend <em>unknown</em>); with a cap, each run needs <code>--estimated-cost-cents</code>. The cap gates estimates, not actual charges`}</li>
-  </ul>`;
-}
-
 /** ready / needs_setup / disabled / error, plus what is missing. */
 function readiness(a, m) {
   const missing = m.config_fields.filter((f) => f.required && !a.config?.[f.key]).map((f) => f.key);
-  if (m.needs_secret && !a.secret_ref) missing.push("secret name");
+  if (m.needs_secret && !a.secret_ref && !a.api_key_last4) missing.push("API key");
   if (m.runner === "local" && !a.runner_device_id && a.status !== "ready") missing.push("runner device (Edit)");
   const state = !a.enabled ? "disabled" : a.status === "error" ? "error" : a.status === "ready" && !missing.length ? "ready" : "needs_setup";
   const how = m.runner === "managed" ? "Verify" : "run agent-ws doctor on the device";
@@ -246,41 +279,35 @@ const costLine = (a) =>
   ${a.cost_cap_cents != null && a.spent_cents == null ? h`<div class="detail warn" data-spend-unknown>Cap set but spend unknown: every run is refused (COST_UNKNOWN). Edit → set a spend baseline.</div>` : ""}`;
 
 async function accountsView() {
-  const [catalog, accounts, devices] = await Promise.all([api("GET", "/catalog"), api("GET", "/accounts"), api("GET", "/devices")]);
+  const [catalog, accounts, devices, workspaces] = await Promise.all([api("GET", "/catalog"), api("GET", "/accounts"), api("GET", "/devices"), api("GET", "/workspaces")]);
   const deviceName = (id) => devices.find((d) => d.id === id)?.name ?? id;
+  const repos = defaultRepos(accounts, workspaces);
   render(main, h`<h1>Providers</h1>
     <p class="muted">Accounts are rows in D1: add or change them here without a redeploy. Paid accounts only run with <code>--allow-paid</code>.</p>
     ${catalog.map((m) => {
       const mine = accounts.filter((a) => a.provider_id === m.id);
-      return h`<section class="card provider">
-        <div class="row between"><h2>${m.name} <small class="muted">${m.id}</small></h2>
-          <button data-add="${m.id}">Add account</button></div>
-        <p class="tags">
-          <span class="tag">${m.runner === "managed" ? "runs via provider API" : "runs on your device"}</span>
-          <span class="tag ${m.paid ? "paid" : ""}">${m.paid ? "paid" : "no provider bill"}</span>
-          <span class="tag">cost: ${m.cost_model}</span>
-          ${Object.entries(m.capabilities).map(([k, v]) => h`<span class="tag ${v ? "yes" : "no"}">${k} ${v ? "✓" : "✗"}</span>`)}
-        </p>
-        ${requirements(m)}
-        <details><summary>Setup${m.unverified.length ? " and unverified parts" : ""}</summary>
-          <ol>${m.setup.map((s) => h`<li>${s}</li>`)}</ol>
-          ${m.unverified.length ? h`<p class="warn">Not yet checked against a live account:</p><ul>${m.unverified.map((s) => h`<li>${s}</li>`)}</ul>` : ""}
-          ${m.docs_url ? h`<p><a href="${m.docs_url}" target="_blank" rel="noopener">Provider docs</a></p>` : ""}
-        </details>
+      return h`<section class="card provider" data-provider="${m.id}">
+        <div class="row between"><h2>${m.name}</h2>
+          ${m.id === "local" ? "" : h`<button data-add="${m.id}">Add account</button>`}</div>
+        <p class="muted blurb">${blurb(m)}</p>
         ${mine.length ? h`<table class="cards"><thead><tr><th>Account</th><th>Readiness</th><th>Prio</th><th>Limits</th><th>Cost</th><th>Repos</th><th></th></tr></thead><tbody>
           ${mine.map((a) => {
             const r = readiness(a, m);
+            const info = a.provider_info;
             return h`<tr class="${a.enabled ? "" : "off"}" data-account="${a.name}" data-readiness="${r.state}" data-row="${a.id}">
             <td data-label="Account"><strong>${a.name}</strong>
+              ${info?.identity ? h`<div class="detail">${info.identity}</div>` : ""}
+              ${a.api_key_last4 ? h`<div class="detail">API key …${a.api_key_last4}</div>` : a.secret_ref ? h`<div class="detail">Worker secret <code>${a.secret_ref}</code></div>` : ""}
               ${m.config_fields.filter((f) => a.config?.[f.key]).map((f) => h`<div class="detail">${f.key}: <code>${a.config[f.key]}</code></div>`)}
-              ${m.runner === "local" ? h`<div class="detail">runner device: ${a.runner_device_id ? deviceName(a.runner_device_id) : "none"}</div>` : ""}
-              ${m.id === "colab" ? h`<div class="detail">profile <code>~/.agent-ws/colab/${a.id}/</code></div>` : ""}</td>
+              ${info?.usage ? h`<div class="detail">${m.name}: ${info.usage}</div>` : ""}
+              ${m.runner === "local" && m.id !== "local" ? h`<div class="detail">runner device: ${a.runner_device_id ? deviceName(a.runner_device_id) : "none"}</div>` : ""}
+              ${m.id === "colab" ? h`<details class="detail"><summary>Sign in with Google (on the device)</summary><code>${colabLogin(a.id)}</code></details>` : ""}</td>
             <td data-label="Readiness">${badge(r.state)}${r.hint ? h`<div class="detail warn">${r.hint}</div>` : ""}<div class="detail">${a.status_detail}</div></td>
             <td data-label="Priority">${a.priority}</td>
             <td data-label="Limits">${a.max_concurrency} at once · ${a.daily_job_limit ?? "∞"}/day</td>
             <td data-label="Cost">${costLine(a)}</td>
             <td data-label="Repos">${a.repo_allowlist.length ? a.repo_allowlist.join(", ") : h`<span class="warn">none allowed</span>`}</td>
-            <td class="actions"><button data-verify="${a.id}" data-focus-key="verify:${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>
+            <td class="actions">${m.id === "local" ? "" : h`<button data-verify="${a.id}" data-focus-key="verify:${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>`}
               <button class="secondary" data-toggle="${a.id}" data-on="${a.enabled ? 0 : 1}" data-focus-key="toggle:${a.id}">${a.enabled ? "Disable" : "Enable"}</button>
               <button class="secondary" data-edit="${a.id}" data-focus-key="edit:${a.id}">Edit</button>
               <button class="danger" data-del="${a.id}" data-focus-key="del:${a.id}">Delete</button></td></tr>`;
@@ -294,7 +321,17 @@ async function accountsView() {
   main.querySelectorAll("[data-add]").forEach((b) =>
     b.addEventListener("click", () => {
       const m = manifest(b.dataset.add);
-      openModal(h`<h2>Add ${m.name} account</h2>${accountForm(m, {}, devices)}`, (el) => api("POST", "/accounts", { provider_id: m.id, ...readAccountForm(el) }));
+      openModal(h`<h2>Add ${m.name} account</h2>${accountForm(m, {}, devices, repos)}`, async (el) => {
+        const a = await api("POST", "/accounts", { provider_id: m.id, ...readAccountForm(el) });
+        if (m.id === "colab") {
+          return h`<h2>Sign in ${a.name} with Google</h2>
+            <p>Run this once on the device that runs Colab jobs. It opens Google sign-in and keeps the token in this account's own profile on that device.</p>
+            <pre data-colab-login>${colabLogin(a.id)}</pre>
+            <p class="muted">Then start a Colab runtime, set its session name (Edit → Advanced) and run <code>agent-ws doctor</code> there.</p>
+            <div class="row"><button type="button" id="cancel">Done</button></div>`;
+        }
+        if (a.status !== "ready") flash(`${a.name} added: ${a.status_detail || "check it with Verify"}`, "info");
+      });
     }),
   );
   main.querySelectorAll("[data-edit]").forEach((b) =>

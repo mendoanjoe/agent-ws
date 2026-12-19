@@ -22,7 +22,9 @@ export interface Env {
   BOOTSTRAP_TOKEN?: string;
   /** Local-runner lease in ms, renewed by heartbeats (default 15 min). Tests shorten it. */
   RUNNER_LEASE_MS?: string;
-  /** Provider credentials, named by accounts.secret_ref. */
+  /** Encrypts provider API keys stored in D1 (accounts.secret_enc); 32+ characters, set once. */
+  PROVIDER_KEY_ENCRYPTION_KEY?: string;
+  /** Legacy provider credentials, named by accounts.secret_ref. */
   [secret: string]: unknown;
 }
 

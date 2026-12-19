@@ -1,12 +1,14 @@
-import type { AccountStatus, ProviderManifest } from "../../../contracts/v1/api.ts";
+import type { AccountStatus, ProviderInfo, ProviderManifest } from "../../../contracts/v1/api.ts";
 
 export interface AccountCtx {
   id: string;
   name: string;
   config: Record<string, string>;
-  /** Value of the Worker secret named by secret_ref; never stored or logged. */
+  /** The decrypted dashboard key, else the Worker secret named by secret_ref; never stored or logged. */
   secret: string | null;
   secret_ref: string | null;
+  /** Why a stored key could not be decrypted (master key unset or changed), or null. */
+  secret_error?: string | null;
   fetch: typeof fetch;
 }
 
@@ -31,6 +33,11 @@ export interface Adapter {
   verify(a: AccountCtx): Promise<Verification>;
   /** Present only when the adapter can run commands from the Worker (runner "managed"). */
   exec?(a: AccountCtx, command: string[]): Promise<ExecResult>;
+  /**
+   * Read-only: who the key belongs to, its existing targets and usage. Throws ProviderDown
+   * when the key is rejected. `name` is a default account name, when the provider has one.
+   */
+  discover?(a: AccountCtx): Promise<Omit<ProviderInfo, "checked_at"> & { name: string | null }>;
   /** Extra env the local runner needs (e.g. an isolated profile directory). */
   runnerEnv?(accountId: string): Record<string, string>;
 }
@@ -42,7 +49,7 @@ export class ProviderNoAnswer extends Error {}
 export const isAbort = (e: unknown) => e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
 
 /** Worker bindings and settings that are never a provider credential. */
-const NOT_SECRETS = new Set(["BOOTSTRAP_TOKEN", "DB", "ASSETS", "RUNNER_LEASE_MS"]);
+const NOT_SECRETS = new Set(["BOOTSTRAP_TOKEN", "DB", "ASSETS", "RUNNER_LEASE_MS", "PROVIDER_KEY_ENCRYPTION_KEY"]);
 
 /** The prefix every secret_ref of a provider must carry: `VERS_` for vers, `BOAT_` for boat. */
 export const secretPrefix = (provider_id: string) => provider_id.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_";
@@ -67,9 +74,11 @@ export const shellJoin = (argv: string[]): string =>
 
 export const missingSecret = (a: AccountCtx): Verification => ({
   status: "needs_setup",
-  detail: a.secret_ref
-    ? `secret ${a.secret_ref} is not set on the Worker: sv set ${a.secret_ref} -e production, then sv push cf -e production`
-    : "set a secret reference (secret_ref) naming the Worker secret that holds the API key (its name starts with the provider id, like VERS_KEY_WORK)",
+  detail:
+    a.secret_error ??
+    (a.secret_ref
+      ? `secret ${a.secret_ref} is not set on the Worker: sv set ${a.secret_ref} -e production, then sv push cf -e production (or paste the API key in the dashboard: Edit → API key)`
+      : "no API key: paste it in the dashboard (Edit → API key)"),
   balance_cents: null,
 });
 
@@ -146,6 +155,39 @@ export async function targetVerify(
   const state = String(t.state(body) ?? "unknown");
   if (t.ready.includes(state)) return { status: "ready", detail: `${t.field} ${id} is ${state}`, balance_cents: null };
   return { status: "needs_setup", detail: `${t.field} ${id} is ${state}; start or resume it, then verify again`, balance_cents: null };
+}
+
+type J = Record<string, any>;
+const text = (v: unknown) => (typeof v === "string" && v ? v : null);
+
+/**
+ * `discover` from read-only GETs: `list` (existing targets) is the key check and must
+ * succeed; `who` (identity) and `use` (usage) are extras a restricted key may lack.
+ * Creates, starts and picks nothing.
+ */
+export async function discoverWith(
+  a: AccountCtx,
+  auth: Auth,
+  o: {
+    list: string;
+    targets: (b: J) => J[] | undefined;
+    who?: string;
+    identity?: (w: J) => unknown[];
+    name?: (w: J) => unknown;
+    use?: string;
+    usage?: (u: J) => string | null;
+  },
+) {
+  const get = async (url: string | undefined): Promise<J | null> => (url ? (await call(a, url, auth)).json() : null);
+  const [list, who, use] = await Promise.all([get(o.list), get(o.who).catch(() => null), get(o.use).catch(() => null)]);
+  const ts = o.targets(list ?? {});
+  return {
+    name: (who && text(o.name?.(who))?.slice(0, 60)) ?? null,
+    identity: (who && o.identity?.(who).map(text).filter(Boolean).join(" · ")) || null,
+    // shortcut: first page only; a key with more targets picks one by id in Edit.
+    targets: Array.isArray(ts) ? ts.map((t) => ({ id: String(t.id), state: String(t.state ?? "unknown") })) : [],
+    usage: (use && o.usage?.(use)) || null,
+  };
 }
 
 /** Parses an SSE exec stream: stdout/stderr chunks, then one exit (result) or error event. */

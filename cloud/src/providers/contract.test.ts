@@ -39,6 +39,7 @@ const MANAGED = {
     exec: [/api\.vers\.sh\/api\/v2\/computers\/c1\/exec$/, { exit_code: 3, stdout: "o", stderr: "e" }],
     request: (b: any) => assert.deepEqual(b, { command: ["echo", "it's"], timeout_secs: 300 }),
     auth: (h: Record<string, string>) => h.authorization === `Bearer ${SECRET}`,
+    list: [/api\.vers\.sh\/api\/v2\/computers\?limit=50$/, { computers: [{ computer_id: "c1", state: "running" }], next_cursor: null }],
   },
   boat: {
     config: { sandbox_id: "bx_23456789" },
@@ -46,6 +47,7 @@ const MANAGED = {
     exec: [/boat\.dev\/api\/v1\/sandboxes\/bx_23456789\/commands$/, { ok: true, success: false, exitCode: 3, stdout: "o", stderr: "e", timedOut: false }],
     request: (b: any) => assert.deepEqual(b, { command: `echo 'it'\\''s'`, timeoutSeconds: 300 }),
     auth: (h: Record<string, string>) => h.authorization === `Bearer ${SECRET}`,
+    list: [/boat\.dev\/api\/v1\/sandboxes\?limit=50&state=!archived$/, { ok: true, sandboxes: [{ id: "bx_23456789", state: "idle" }] }],
   },
   instabox: {
     config: { machine_id: "m_abc" },
@@ -53,6 +55,7 @@ const MANAGED = {
     exec: [/api\.instabox\.sh\/v1\/machines\/m_abc\/exec$/, { exitCode: 3, stdout: "o", stderr: "e", timedOut: false, truncated: false }],
     request: (b: any) => assert.deepEqual(b, { argv: ["echo", "it's"], timeoutSeconds: 300 }),
     auth: (h: Record<string, string>) => h["x-api-key"] === SECRET && !h.authorization,
+    list: [/api\.instabox\.sh\/v1\/machines\?limit=50$/, { machines: [{ id: "m_abc", state: "running" }], nextCursor: null }],
   },
   freestyle: {
     config: { vm_id: "vm1" },
@@ -60,6 +63,7 @@ const MANAGED = {
     exec: [/api\.freestyle\.sh\/v5\/vms\/vm1\/exec-await$/, { statusCode: 3, stdout: "o", stderr: "e" }],
     request: (b: any) => assert.deepEqual(b, { command: `echo 'it'\\''s'`, timeoutMs: 300000 }),
     auth: (h: Record<string, string>) => h.authorization === `Bearer ${SECRET}`,
+    list: [/api\.freestyle\.sh\/v5\/vms\?limit=50$/, { vms: [{ id: "vm1", state: "running" }], totalCount: 1, runningCount: 1 }],
   },
 } as const;
 
@@ -73,7 +77,7 @@ test("catalog has exactly the seven providers with honest manifests", () => {
     // The Worker runtime cannot spawn ssh/CLIs: local-runner adapters have no Worker exec.
     if (m.runner === "local") assert.equal(a.exec, undefined, `${m.id} must not exec inside the Worker`);
     if (m.runner === "managed") {
-      assert.ok(m.needs_secret && typeof a.exec === "function");
+      assert.ok(m.needs_secret && typeof a.exec === "function" && typeof a.discover === "function", `${m.id}: a pasted key is checked on save`);
       assert.ok(m.config_fields.some((f) => f.required && /_id$/.test(f.key)), `${m.id} needs an explicit existing target id`);
     }
     assert.ok(m.config_fields.every((f) => !/key|secret|token|pass/i.test(f.key)), `${m.id} config holds no secrets`);
@@ -126,6 +130,16 @@ for (const [id, p] of Object.entries(MANAGED)) {
       const bad = mock([[re as RegExp, () => Response.json({ error: "x" }, { status })]]);
       await assert.rejects(a.exec!(ctx(p.config, bad.fetcher), ["true"]), (e: Error) => e.name === "Error" && !e.message.includes(SECRET));
     }
+  });
+
+  test(`${id}: discover lists existing targets with read-only GETs and rejects a bad key`, async () => {
+    const [re, body] = p.list;
+    const m = mock([[re as RegExp, () => Response.json(body)]]);
+    const d = await a.discover!(ctx({}, m.fetcher));
+    assert.deepEqual(d.targets.map((t) => t.id), [Object.values(p.config)[0]]);
+    assert.ok(m.seen.length >= 1 && m.seen.every((s) => s.method === "GET" && p.auth(s.headers)), "GETs only, official auth");
+    const denied = mock([[/./, () => Response.json({ error: "unauthorized" }, { status: 401 })]]);
+    await assert.rejects(a.discover!(ctx({}, denied.fetcher)), (e: Error) => /HTTP 401/.test(e.message) && !e.message.includes(SECRET));
   });
 }
 
