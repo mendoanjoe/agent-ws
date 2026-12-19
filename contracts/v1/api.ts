@@ -21,6 +21,8 @@ export type ErrorCode =
   | "COST_CAP_REACHED"
   | "COST_UNKNOWN"
   | "CANCELLED"
+  /** 409 on cancel with `never_ran` after the server recorded the task's start. */
+  | "ALREADY_STARTED"
   | "PROVIDER_UNREACHABLE"
   | "UNSUPPORTED"
   | "INTERNAL";
@@ -199,7 +201,7 @@ export interface TaskCreated {
  *   Charges max(reported cost_cents, estimated_cost_cents) for a billed task.
  * - `POST /tasks/:id/cancel` (run) → Task. Body optional: `{ never_ran?: boolean }`. Before `started_at`:
  *   uncharged. After it: the estimate is charged once. `never_ran` (the task's own device only) is
- *   accepted only before `started_at`; after it → 409 CONFLICT and nothing changes. Only a `reserved`
+ *   accepted only before `started_at`; after it → 409 ALREADY_STARTED and nothing changes. Only a `reserved`
  *   task or a running local-runner task; a managed command already at the provider → 409. Lease
  *   expiry after the start charges the estimate too (managed lease 15 min, local runner 15 min
  *   renewed by heartbeats).

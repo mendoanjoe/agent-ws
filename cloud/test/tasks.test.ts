@@ -205,3 +205,43 @@ test("Edit → Save of safe fields keeps a local-runner account verified; identi
     assert.equal(blocked.body.code, "FORBIDDEN", "runs wait for doctor / re-verify");
   }
 });
+
+test("a verification only counts for the settings it checked: a PATCH mid-verify wins, concurrent PATCHes stay unverified", async () => {
+  let release!: () => void;
+  let gate: Promise<void> | null = null;
+  let checks = 0;
+  const o = await ownerApp({ FREESTYLE_KEY: "fs-secret-value" }, async () => {
+    checks++;
+    if (gate) await gate;
+    return Response.json({ state: "running" });
+  });
+  const acc = await o.account({ provider_id: "freestyle", name: "fs", secret_ref: "FREESTYLE_KEY", config: { vm_id: "vm1" }, repo_allowlist: ["github.com/acme/*"] });
+  const get = async () => (await o.as("GET", "/accounts")).body.find((a: any) => a.id === acc.id);
+
+  // Unchanged settings: the verify marks it ready.
+  assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready");
+
+  // The verify of vm1 answers only after the target moved to vm2: vm2 was never checked.
+  gate = new Promise<void>((r) => (release = r));
+  const verifying = o.as("POST", `/accounts/${acc.id}/verify`, {});
+  while (checks < 2) await new Promise((r) => setTimeout(r, 5));
+  assert.equal((await o.as("PATCH", `/accounts/${acc.id}`, { config: { vm_id: "vm2" } })).body.status, "unverified");
+  release();
+  assert.equal((await verifying).body.status, "unverified", "a stale verify is dropped");
+  assert.equal((await get()).status, "unverified");
+  gate = null;
+  assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready", "a fresh verify of vm2 counts");
+
+  // Two Edit → Saves at once, one moving the target: whichever lands last, it is not left verified.
+  for (let i = 0; i < 5; i++) {
+    const vm = `vm-${i}`;
+    await Promise.all([
+      o.as("PATCH", `/accounts/${acc.id}`, { config: { vm_id: vm } }),
+      o.as("PATCH", `/accounts/${acc.id}`, { config: (await get()).config, priority: i }),
+    ]);
+    const now = await get();
+    assert.equal(now.status, "unverified", JSON.stringify(now));
+    assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready");
+  }
+  assert.ok(!("settings_version" in (await get())), "the version stays internal");
+});

@@ -150,6 +150,7 @@ test("post-start cancel charges the estimate once; never_ran is refused once the
   const nr = await post(v.id, "cancel", { never_ran: true });
   assert.equal(nr.status, 409);
   assert.match(nr.body.error, /recorded this task's start, so never_ran is refused/);
+  assert.equal(nr.body.code, "ALREADY_STARTED", "a machine-readable code, not only the wording");
   const still = (await o.call("GET", `/tasks/${v.id}`, { key: d.key })).body;
   assert.deepEqual([still.state, still.cost_cents], ["running", null]);
   assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [100, 50]);
@@ -333,4 +334,64 @@ test("managed: every provider fetch carries a ~310 s abort; a timeout charges th
   assert.equal((await go()).body.task.id, r.body.task.id);
   assert.equal(execs(), 1);
   assert.equal(count(o, "SELECT count(*) AS n FROM tasks"), 1);
+});
+
+/** A response whose headers arrive at once; its body sends `first`, then stalls until the abort fires (simulated). */
+const stalledBody = (contentType: string, first: string) =>
+  new Response(
+    new ReadableStream({
+      start: (ctl) => ctl.enqueue(new TextEncoder().encode(first)),
+      pull: () => new Promise((_, bad) => setTimeout(() => bad(new DOMException("The operation was aborted due to timeout", "TimeoutError")), 30)),
+    }),
+    { headers: { "content-type": contentType } },
+  );
+
+test("managed: a timeout while the body is read (JSON or SSE) is ProviderNoAnswer: 201, charged the bound once", async () => {
+  // freestyle reads res.json(); instabox reads res.text() of an SSE stream.
+  for (const p of [
+    { id: "freestyle", key: "FREESTYLE_KEY", cfg: { vm_id: "vm1" }, exec: "/exec-await", body: () => stalledBody("application/json", "{") },
+    { id: "instabox", key: "INSTABOX_KEY", cfg: { machine_id: "m1" }, exec: "/exec", body: () => stalledBody("text/event-stream", "event: stdout\ndata: partial\n\n") },
+  ]) {
+    let execs = 0;
+    const o = await ownerApp({ [p.key]: "fake-provider-value" }, async (u) => {
+      if (String(u).endsWith(p.exec)) {
+        execs++;
+        return p.body();
+      }
+      return Response.json({ state: "running" });
+    });
+    const d = await o.device("laptop");
+    const acc = await o.account({ provider_id: p.id, name: p.id, secret_ref: p.key, config: p.cfg, cost_cap_cents: 500, repo_allowlist: ["github.com/acme/*"] });
+    assert.equal((await o.as("POST", `/accounts/${acc.id}/verify`, {})).body.status, "ready", p.id);
+    const go = () => o.call("POST", "/tasks", { key: d.key, body: runReq({ allow_paid: true, estimated_cost_cents: 20, client_request_id: CRID }) });
+    const r = await go();
+    assert.equal(r.status, 201, `${p.id}: ${JSON.stringify(r.body)}`);
+    assert.deepEqual([r.body.task.state, r.body.task.cost_cents], ["failed", 20], p.id);
+    assert.match(r.body.task.error, /the response body did not arrive within 310 s; the command may have run, charged the estimate/);
+    assert.doesNotMatch(r.body.task.error, /unreadable/);
+    const after = (await o.as("GET", "/accounts")).body.find((x: any) => x.id === acc.id);
+    assert.deepEqual([after.spent_cents, after.reserved_cents], [20, 0], `${p.id}: charged once`);
+    assert.equal((await go()).body.task.id, r.body.task.id);
+    assert.equal(execs, 1);
+  }
+});
+
+test("managed: a slow body that completes before the abort is unaffected", async () => {
+  const { go, account, execs } = await managedWorld(async () =>
+    new Response(
+      new ReadableStream({
+        start: async (ctl) => {
+          await sleep(150);
+          ctl.enqueue(new TextEncoder().encode(JSON.stringify({ state: "running", statusCode: 0, stdout: "slow but fine\n", stderr: "" })));
+          ctl.close();
+        },
+      }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  );
+  const r = await go();
+  assert.equal(r.status, 201);
+  assert.deepEqual([r.body.task.state, r.body.task.output_tail, r.body.task.error], ["succeeded", "slow but fine\n", null]);
+  assert.deepEqual([(await account()).spent_cents, (await account()).reserved_cents], [20, 0]);
+  assert.equal(execs(), 1);
 });

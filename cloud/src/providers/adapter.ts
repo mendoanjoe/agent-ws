@@ -38,6 +38,8 @@ export interface Adapter {
 export class ProviderDown extends Error {}
 /** The request was sent but no answer came in time: the command may have run (charge the bound). */
 export class ProviderNoAnswer extends Error {}
+/** What a fetch or a body read throws when its AbortSignal fired. */
+export const isAbort = (e: unknown) => e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
 
 /** Worker bindings and settings that are never a provider credential. */
 const NOT_SECRETS = new Set(["BOOTSTRAP_TOKEN", "DB", "ASSETS", "RUNNER_LEASE_MS"]);
@@ -108,7 +110,7 @@ export async function call(a: AccountCtx, url: string, auth: Auth, body?: unknow
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
   } catch (e) {
-    if ((e as Error)?.name === "TimeoutError") {
+    if (isAbort(e)) {
       throw new ProviderNoAnswer(`${host}: no answer within ${FETCH_TIMEOUT_MS / 1000} s`);
     }
     throw new ProviderDown(`cannot reach ${host}`);

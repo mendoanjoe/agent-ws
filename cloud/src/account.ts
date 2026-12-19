@@ -145,14 +145,23 @@ export async function updateAccount(c: Ctx, id: string): Promise<Response> {
   // A change to what was verified (identity, target, credentials, repos, who checks it)
   // invalidates the verification. Caps, spend, priority, limits and enabled do not: the
   // dashboard always sends every field, so compare values, not presence.
-  const verified = await c.env.DB.prepare("SELECT name, secret_ref, config, repo_allowlist, runner_device_id FROM accounts WHERE id = ?").bind(id).first<Record<string, unknown>>();
-  if (Object.keys(VERIFIED_AS).some((k) => k in f && VERIFIED_AS[k](f[k]) !== VERIFIED_AS[k](verified?.[k]))) {
-    Object.assign(f, { status: "unverified", status_detail: "settings changed; verify again", verified_at: null });
+  // Compare-and-set on settings_version: every change to a verified column bumps it, so
+  // an UPDATE that still finds the version it compared against wrote over exactly the
+  // values it compared; otherwise a concurrent PATCH won and we compare again.
+  for (let attempt = 0; Object.keys(f).length && attempt < 5; attempt++) {
+    const old = await c.env.DB.prepare("SELECT name, secret_ref, config, repo_allowlist, runner_device_id, settings_version FROM accounts WHERE id = ?")
+      .bind(id)
+      .first<Record<string, unknown>>();
+    if (!old) return fail(404, "NOT_FOUND", "no account with that id");
+    const changed = Object.keys(VERIFIED_AS).some((k) => k in f && VERIFIED_AS[k](f[k]) !== VERIFIED_AS[k](old[k]));
+    const set = changed ? { ...f, status: "unverified", status_detail: "settings changed; verify again", verified_at: null, settings_version: Number(old.settings_version) + 1 } : f;
+    const keys = Object.keys(set);
+    const r = await c.env.DB.prepare(`UPDATE accounts SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ? AND settings_version = ?`)
+      .bind(...Object.values(set), id, old.settings_version)
+      .run();
+    if (r.meta.changes === 1) return json(await getAccount(c, id));
   }
-  const keys = Object.keys(f);
-  if (keys.length) {
-    await c.env.DB.prepare(`UPDATE accounts SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`).bind(...Object.values(f), id).run();
-  }
+  if (Object.keys(f).length) fail(409, "CONFLICT", "the account kept changing while it was saved; try again");
   return json(await getAccount(c, id));
 }
 
@@ -167,18 +176,26 @@ export async function deleteAccount(c: Ctx, id: string): Promise<Response> {
   return json({ ok: true, deleted: !used });
 }
 
-async function saveVerification(c: Ctx, id: string, v: Verification): Promise<Account> {
-  await c.env.DB.prepare("UPDATE accounts SET status = ?, status_detail = ?, balance_cents = ?, verified_at = ? WHERE id = ?")
-    .bind(v.status, v.detail, v.balance_cents, v.status === "ready" ? c.now : null, id)
+/** The settings version a verification is about to check; read before the settings themselves. */
+async function settingsVersion(c: Ctx, id: string): Promise<number> {
+  const r = await c.env.DB.prepare("SELECT settings_version FROM accounts WHERE id = ?").bind(id).first<{ settings_version: number }>();
+  return r?.settings_version ?? -1;
+}
+
+/** Saves a result only if the settings it checked are still current; a stale one is dropped. */
+async function saveVerification(c: Ctx, id: string, version: number, v: Verification): Promise<Account> {
+  await c.env.DB.prepare("UPDATE accounts SET status = ?, status_detail = ?, balance_cents = ?, verified_at = ? WHERE id = ? AND settings_version = ?")
+    .bind(v.status, v.detail, v.balance_cents, v.status === "ready" ? c.now : null, id, version)
     .run();
   return getAccount(c, id);
 }
 
 /** Verify / reconnect. Managed adapters call the provider; local-runner ones say how to check on the device. */
 export async function verifyAccount(c: Ctx, id: string): Promise<Response> {
+  const version = await settingsVersion(c, id);
   const a = await getAccount(c, id);
   const v = await adapterFor(a.provider_id).verify(accountCtx(c, a));
-  return json(await saveVerification(c, id, v));
+  return json(await saveVerification(c, id, version, v));
 }
 
 /**
@@ -187,6 +204,7 @@ export async function verifyAccount(c: Ctx, id: string): Promise<Response> {
  * or the owner may change its readiness.
  */
 export async function runnerCheck(c: Ctx, id: string, p: Principal): Promise<Response> {
+  const version = await settingsVersion(c, id);
   const a = await getAccount(c, id);
   if (adapterFor(a.provider_id).manifest.runner !== "local") fail(400, "INVALID_INPUT", "only local-runner accounts are checked on the device");
   if (p.kind === "device" && a.runner_device_id !== p.device.id) {
@@ -194,5 +212,5 @@ export async function runnerCheck(c: Ctx, id: string, p: Principal): Promise<Res
   }
   const b = await body(c.req);
   const detail = str(b.detail, "detail", 500);
-  return json(await saveVerification(c, id, { status: b.ok === true ? "ready" : "needs_setup", detail, balance_cents: null }));
+  return json(await saveVerification(c, id, version, { status: b.ok === true ? "ready" : "needs_setup", detail, balance_cents: null }));
 }

@@ -3,7 +3,7 @@ import { accountCtx, adapterFor, getAccount, listAccounts } from "./account.ts";
 import type { Principal } from "./auth.ts";
 import { sha256 } from "./crypto.ts";
 import { type Ctx, body, fail, int, json, newId, optInt, str, strList } from "./http.ts";
-import { ProviderDown, ProviderNoAnswer, secretRefError } from "./providers/adapter.ts";
+import { FETCH_TIMEOUT_MS, ProviderDown, ProviderNoAnswer, isAbort, secretRefError } from "./providers/adapter.ts";
 import { LEASE_MS, cancel, fullReason, markRunning, renewLease, reserve, runnerLease, settle, sweepExpired } from "./resource.ts";
 import { normalizeRepo, repoAllowed, upsertWorkspace } from "./workspace.ts";
 
@@ -188,7 +188,10 @@ async function runManaged(c: Ctx, task_id: string, a: Account, command: string[]
       charge: true,
     });
     return null;
-  } catch (e) {
+  } catch (err) {
+    // The 310 s abort also covers reading the body (res.json(), res.text(), SSE), which the
+    // adapters do outside call(): that is the provider not answering in time, too.
+    const e = isAbort(err) ? new ProviderNoAnswer(`${a.provider_id}: the response body did not arrive within ${FETCH_TIMEOUT_MS / 1000} s`) : err;
     // ProviderDown = unreachable or refused (non-2xx): nothing ran, charge nothing.
     // Anything else came after the provider accepted the command (e.g. an unreadable
     // 2xx body), so it may have run and cost money: charge the reserved estimate.
@@ -275,7 +278,7 @@ export async function cancelTask(c: Ctx, p: Principal, id: string): Promise<Resp
   if (!(await cancel(c, id, neverRan))) {
     const now = await getTask(c, id);
     if (neverRan && now.started_at != null && (now.state === "reserved" || now.state === "running")) {
-      fail(409, "CONFLICT", "the server recorded this task's start, so never_ran is refused; cancel without it (charges the estimate) or report the result");
+      fail(409, "ALREADY_STARTED", "the server recorded this task's start, so never_ran is refused; cancel without it (charges the estimate) or report the result");
     }
     fail(409, "CONFLICT", now.runner === "managed" && now.state === "running" ? "a managed command is running at the provider; it settles when it returns or times out" : `task is already ${now.state}`);
   }
