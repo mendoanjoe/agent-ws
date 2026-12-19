@@ -374,7 +374,7 @@ async function tasksView() {
 
 async function resourcesView() {
   const rows = await api("GET", "/resources");
-  render(main, h`<h1>Reservations</h1><p class="muted">One row per concurrency slot taken. A device's running command renews its lease (15 min) with heartbeats; a managed task's lasts 2 hours. An expired lease frees the slot: uncharged if the command never started, its estimate charged if it had.</p>
+  render(main, h`<h1>Reservations</h1><p class="muted">One row per concurrency slot taken. A device's running command renews its lease (15 min) with heartbeats; a managed task's lasts 15 min. An expired lease frees the slot: uncharged if the command never started, its estimate charged if it had.</p>
     <table class="cards"><thead><tr><th>Account</th><th>Task</th><th>State</th><th>Reserved</th><th>Released</th></tr></thead><tbody>
     ${rows.map((r) => h`<tr><td data-label="Account">${r.provider_id}/${r.account_name}</td><td data-label="Task"><code>${r.task_id}</code></td>
       <td data-label="State">${badge(r.expired ? "expired" : r.state)}</td><td data-label="Reserved">${when(r.created_at)}</td><td data-label="Released">${when(r.released_at)}</td></tr>`)}

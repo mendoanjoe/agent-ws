@@ -152,6 +152,12 @@ try {
       await shot(v);
       const theadShown = await evaluate(`(() => { const t = document.querySelector('table.cards thead'); return t ? getComputedStyle(t).display !== 'none' : null })()`);
       if (theadShown !== null) assert.equal(theadShown, !vp.mobile, `${vp.name}/${v}: table header should be ${vp.mobile ? "hidden (card layout)" : "shown"}`);
+      if (v === "resources") {
+        const intro = await evaluate(`document.querySelector('main p.muted').innerText`);
+        assert.match(intro, /a managed task's lasts 15 min\./, `${vp.name}/resources: managed lease text`);
+        assert.doesNotMatch(intro, /hour/, `${vp.name}/resources: no stale 2-hour lease`);
+        report.push(`${vp.name}/resources-lease-text: ok (managed lease 15 min)`);
+      }
     }
     // Requirements and readiness per provider and account.
     await evaluate(`location.hash = '#accounts'`);
