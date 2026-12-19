@@ -1,0 +1,11 @@
+{
+  "repo": "github.com/acme/web",
+  "workspace": "fix-login",
+  "command": [
+    "npm",
+    "test"
+  ],
+  "provider": "local",
+  "estimated_cost_cents": null,
+  "client_request_id": "req_0123456789abcdef0123456789abcdef"
+}

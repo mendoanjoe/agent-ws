@@ -193,6 +193,13 @@ Every command accepts `--json` for scripts.
 | `trust` | Allow the hooks in `.agent-ws.toml` to run (again after they change) |
 | `claude install` / `uninstall` | Make Claude Code create its worktrees with agent-ws. `--scope local\|project\|user` |
 | `completions SHELL` | Print a completion script for bash, zsh, fish, elvish or powershell |
+| `login` / `logout` | Sign this device in to agent-ws cloud with a device key, or forget it |
+| `doctor` | Check config, device sign-in, cloud reachability and each provider account |
+| `list --cloud` | Provider catalog and named accounts from agent-ws cloud |
+| `run [--provider P] [--account A] [--allow-paid] -- CMD` | Run a command on an allowed, ready account (cloud) |
+| `cancel TASK` | Cancel a cloud task and free its slot |
+
+The cloud commands are optional; see [docs/cloud.md](docs/cloud.md).
 
 ## Desktop app
 

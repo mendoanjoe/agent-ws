@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-ws-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // The dashboard is static; requests to /api/* run the Worker first.
+  "assets": { "directory": "../dashboard", "run_worker_first": ["/api/*"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "agent-ws-cloud", "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID", "migrations_dir": "migrations" }
+  ],
+  "observability": { "enabled": true }
+}

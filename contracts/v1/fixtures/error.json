@@ -1,0 +1,1 @@
+{ "ok": false, "code": "REPO_NOT_ALLOWED", "error": "no enabled account allows repo github.com/acme/secret" }

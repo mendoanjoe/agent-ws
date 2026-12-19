@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::Read;
 
+mod cloud_cmd;
+
 const SKILL_MD: &str = r#"---
 name: agent-ws
 description: Create, checkpoint, sync, inspect, land, and clean up isolated copy-on-write workspaces with agent-ws.
@@ -31,9 +33,17 @@ description: Create, checkpoint, sync, inspect, land, and clean up isolated copy
   - `agent-ws diff <WS> [--stat] --json`
   - `agent-ws land <WS> -m "<msg>" [--allow-self] --json`
   - `agent-ws drop <WS> --if-exists [--allow-self] --json`
+- **Cloud (optional; everything above works without it)**:
+  - `agent-ws doctor --json` (config, device sign-in, reachability, each provider account)
+  - `agent-ws list --cloud --json` (provider catalog and named accounts; `spent_cents: null` = unknown, not 0)
+  - `agent-ws run [--provider P] [--account A] [--repo github.com/o/r] [--workspace W] [--estimated-cost-cents N] --json -- <cmd>` (stdout is exactly the task JSON, command output goes to stderr; exit code is the command's, 130 if the task was cancelled or interrupted)
+  - Paid providers need `--allow-paid`; nothing falls back to a paid account on its own. An account with a cost cap needs `--estimated-cost-cents` (reserved before the run, and charged at least that once the command starts); the cap gates these estimates, it cannot limit what the provider actually bills.
+  - If a run's request times out it prints a request id: `agent-ws cancel --request-id ID` finds and cancels what it made; re-running the same command with `--request-id ID` never runs it twice. Never retry blindly without it.
+  - `agent-ws cancel <TASK_ID> --json`
+  - Sign-in is the user's job (`agent-ws login`, or `sv run -- agent-ws ...` with `AGENT_WS_API_KEY`). Never print or store the key.
 - **JSON errors**:
-  - With `--json`, failures print `{"ok":false,"code":"<CODE>","error":"..."}` to `stderr` and exit `1`.
-  - Codes: `ALREADY_EXISTS`, `NOT_FOUND`, `CONFLICT`, `DIRTY`, `UNTRUSTED_HOOKS`, `LOW_DISK`, `INVALID_INPUT`, `SELF_ACTION_BLOCKED`, `UNSUPPORTED_FS`, `GIT_ERROR`, `INTERNAL`.
+  - With `--json`, failures print `{"ok":false,"code":"<CODE>","error":"..."}` to `stderr` and exit `1`. A failed `run` whose task could not be released adds `"reservation_held":true,"task_id":"..."` (cancel it later, or its lease expires it).
+  - Codes: `ALREADY_EXISTS`, `NOT_FOUND`, `CONFLICT`, `DIRTY`, `UNTRUSTED_HOOKS`, `LOW_DISK`, `INVALID_INPUT`, `SELF_ACTION_BLOCKED`, `UNSUPPORTED_FS`, `GIT_ERROR`, `INTERNAL`, and for cloud commands `UNAUTHORIZED`, `FORBIDDEN` (repo not allowed, paid not allowed, missing scope), `LIMIT_EXCEEDED` (concurrency, daily jobs, cost cap), `UNAVAILABLE` (API or provider unreachable). The server's own code leads the message, e.g. `REPO_NOT_ALLOWED: ...`.
 "#;
 
 /// Instant, isolated workspaces for coding agents (copy-on-write clones + Git worktrees).
@@ -114,6 +124,9 @@ enum Cmd {
         /// With --long: skip the real disk use, which reads every file.
         #[arg(long, requires = "long")]
         no_disk: bool,
+        /// List cloud providers and accounts instead (needs `agent-ws login`).
+        #[arg(long, conflicts_with = "long")]
+        cloud: bool,
     },
     /// List every repository agent-ws keeps workspaces for.
     Repos,
@@ -264,6 +277,59 @@ enum Cmd {
     },
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
+    /// Sign this device in to agent-ws cloud with a device key (typed hidden,
+    /// or piped on stdin). Optional: every local command works without it.
+    Login {
+        /// API base URL (default: AGENT_WS_API_URL or the last one used).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Forget this device's stored key. Revoke it in the dashboard to disable
+    /// it everywhere.
+    Logout,
+    /// Check config, device sign-in, cloud reachability, the local runner and
+    /// every provider account.
+    Doctor,
+    /// Run a command through agent-ws cloud: it picks an allowed, ready account,
+    /// reserves a slot, runs the command, and records the result.
+    Run {
+        /// Provider id (local, ssh, freestyle, ...).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Account name or id.
+        #[arg(long)]
+        account: Option<String>,
+        /// Allow a paid provider. Never implied, even when --account names one.
+        #[arg(long)]
+        allow_paid: bool,
+        /// Upper bound of this run's cost in cents. Reserved against the account's
+        /// cost cap before it starts; required when a paid account has a cap.
+        #[arg(long)]
+        estimated_cost_cents: Option<u64>,
+        /// Repository id like github.com/owner/name (default: from origin).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Workspace name (default: cloud-<random>).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Retry a run whose request timed out: pass the request id it printed (with the
+        /// same command and options). The API returns that request's task; never runs twice.
+        #[arg(long)]
+        request_id: Option<String>,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Cancel a cloud task and release its reservation (charged its estimate if the
+    /// command had started).
+    Cancel {
+        #[arg(required_unless_present = "request_id")]
+        task: Option<String>,
+        /// Cancel the task a `run` request made (its id is printed when the request
+        /// timed out or was interrupted); NOT_FOUND = the request made nothing.
+        #[arg(long, conflicts_with = "task")]
+        request_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -367,11 +433,15 @@ fn main() {
         Err(e) => {
             if json {
                 let code = agent_ws::error_code(&e);
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "ok": false,
                     "code": code,
                     "error": format!("{e:#}"),
                 });
+                if let Some(h) = e.downcast_ref::<cloud_cmd::ReservationHeld>() {
+                    payload["reservation_held"] = true.into();
+                    payload["task_id"] = h.task_id.clone().into();
+                }
                 eprintln!("{payload}");
             } else {
                 eprintln!("agent-ws: {e:#}");
@@ -442,6 +512,35 @@ fn run(cli: Cli) -> Result<i32> {
                 println!("{name:20} {:>3}  {}", r.workspaces, r.root.display());
             }
         }),
+        Cmd::Login { url } => cloud_cmd::login(cli.json, url),
+        Cmd::Logout => cloud_cmd::logout(cli.json),
+        Cmd::Doctor => cloud_cmd::doctor(cli.json),
+        Cmd::List { cloud: true, .. } => cloud_cmd::list(cli.json),
+        Cmd::Cancel { task, request_id } => {
+            cloud_cmd::cancel(cli.json, task.as_deref(), request_id.as_deref())
+        }
+        Cmd::Run {
+            provider,
+            account,
+            allow_paid,
+            estimated_cost_cents,
+            repo,
+            workspace,
+            request_id,
+            command,
+        } => cloud_cmd::run(
+            cli.json,
+            cloud_cmd::RunOpts {
+                provider,
+                account,
+                allow_paid,
+                estimated_cost_cents,
+                repo,
+                workspace,
+                request_id,
+                command,
+            },
+        ),
         cmd => {
             let repo = Repo::discover(&std::env::current_dir()?)?;
             repo_cmd(cli.json, &repo, cmd)
@@ -677,6 +776,7 @@ fn repo_cmd(json: bool, repo: &Repo, cmd: Cmd) -> Result<i32> {
         Cmd::List {
             long: true,
             no_disk,
+            ..
         } => print(json, &repo.list_long(!no_disk)?, |l| {
             println!(
                 "{:20} {:>4} {:>5}  {:10} {:>5}  {:12} {:>9}",
@@ -1135,8 +1235,14 @@ fn repo_cmd(json: bool, repo: &Repo, cmd: Cmd) -> Result<i32> {
                 println!("trusted pre_land: {c}");
             }
         }),
-        Cmd::Skill | Cmd::Completions { .. } | Cmd::Claude { .. } | Cmd::Repos => {
-            unreachable!("handled in run")
-        }
+        Cmd::Skill
+        | Cmd::Completions { .. }
+        | Cmd::Claude { .. }
+        | Cmd::Repos
+        | Cmd::Login { .. }
+        | Cmd::Logout
+        | Cmd::Doctor
+        | Cmd::Run { .. }
+        | Cmd::Cancel { .. } => unreachable!("handled in run"),
     }
 }

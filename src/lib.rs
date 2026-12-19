@@ -13,6 +13,8 @@ compile_error!(
 );
 
 pub mod claude;
+pub mod cloud;
+pub mod colab;
 pub mod config;
 pub mod fsutil;
 pub mod git;
@@ -77,6 +79,14 @@ pub enum ErrorCode {
     UnsupportedFs,
     GitError,
     Internal,
+    /// Cloud: not logged in, or the device key is wrong or revoked.
+    Unauthorized,
+    /// Cloud: scope, repo allowlist or paid-provider rule refused it.
+    Forbidden,
+    /// Cloud: concurrency, job, cost or rate limit reached.
+    LimitExceeded,
+    /// Cloud: the API or a provider cannot be reached.
+    Unavailable,
 }
 
 /// An error carrying an explicit [`ErrorCode`].
@@ -4074,6 +4084,15 @@ impl Repo {
         }
     }
 
+    /// `command` set up to run in a workspace with its environment (`env`), not started.
+    pub fn command(&self, name: &str, command: &[String]) -> Result<std::process::Command> {
+        let m = self.meta(name)?;
+        let (prog, args) = command.split_first().context("no command given")?;
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args).current_dir(&m.path).envs(self.env(&m));
+        Ok(cmd)
+    }
+
     /// Run `command` in a workspace with its environment (`env`), wait for
     /// it, and keep how it ended for `list --long`. Ctrl-C reaches the
     /// command; agent-ws stays to record the result. Returns the exit code,
@@ -4082,10 +4101,8 @@ impl Repo {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
         use std::sync::{Arc, Mutex};
-        let m = self.meta(name)?;
-        let (prog, args) = command.split_first().context("no command given")?;
-        let mut cmd = std::process::Command::new(prog);
-        cmd.args(args).current_dir(&m.path).envs(self.env(&m));
+        let mut cmd = self.command(name, command)?;
+        let prog = &command[0];
         // A log needs the output, so the command writes to pipes that are
         // copied to agent-ws's own stdout and stderr and to the log. That
         // takes the terminal away from it: interactive agents run without.

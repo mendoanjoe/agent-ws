@@ -1,0 +1,14 @@
+{
+  "name": "agent-ws-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 'test/*.test.ts' 'src/**/*.test.ts'",
+    "dev": "node dev/server.ts",
+    "ui-check": "node dev/ui-check.ts",
+    "test:e2e": "node --test --test-concurrency=1 test/e2e.test.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
