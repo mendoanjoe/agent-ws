@@ -157,8 +157,10 @@ async function takeKey(c: Ctx, adapter: Adapter, b: Record<string, unknown>, id:
       info = { ...d, checked_at: c.now };
     } catch (e) {
       const msg = e instanceof ProviderDown || e instanceof ProviderNoAnswer ? e.message : "unreadable provider response";
-      const rejected = /HTTP 40[13]/.test(msg);
-      fail(rejected ? 400 : 502, rejected ? "INVALID_INPUT" : "PROVIDER_UNREACHABLE", `${m.name} did not accept the key (${msg}); nothing was saved`);
+      // Saving a key (Add or Edit): "check the key", not the Reconnect hint the provider error carries.
+      const rejected = /HTTP (40[13])/.exec(msg)?.[1];
+      if (rejected) fail(400, "INVALID_INPUT", `${m.name} rejected this key (HTTP ${rejected}): check the key and try again. Nothing was saved.`);
+      fail(502, "PROVIDER_UNREACHABLE", `${m.name} could not check the key (${msg}); try again. Nothing was saved.`);
     }
   }
   Object.assign(f, { secret_enc: await seal(master!, key, id), secret_last4: key.slice(-4), secret_ref: null, provider_info: info && JSON.stringify({ ...info, name: undefined }) });
@@ -217,7 +219,8 @@ async function insertAccount(c: Ctx, adapter: Adapter, id: string, f: Record<str
  * to reserve a slot and count usage, and a local run happens on whichever device asked, so it
  * needs no setup. Ready at once (free; the CLI still checks git and the binary before each run).
  * Its allowlist starts empty: accounts are tried by provider, so allowing repos here would
- * send runs meant for a paid provider to the device instead. The owner adds repos (Edit).
+ * send runs meant for a paid provider to the device instead. The dashboard shows no Local
+ * card; the owner adds repos through PATCH /accounts/:id.
  */
 export async function ensureLocalAccount(c: Ctx, device_id: string): Promise<void> {
   if (await c.env.DB.prepare("SELECT 1 FROM accounts WHERE provider_id = 'local'").first()) return;

@@ -80,7 +80,7 @@ await api("POST", `/tasks/${t1.task.id}/result`, { exit_code: 0, output_tail: " 
 await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "refactor-api", provider: "local", command: ["cargo", "build"] }, dev.key);
 // A running job on the capped ssh box holds a $1.50 cost bound.
 // An account with task history and nothing running: Delete disables it (QA N6).
-const retired = await api("POST", "/accounts", { provider_id: "local", name: "retired-box", runner_device_id: dev.device.id, repo_allowlist: allow });
+const retired = await api("POST", "/accounts", { provider_id: "ssh", name: "retired-box", runner_device_id: dev.device.id, config: { host: "retired.internal.example", workdir: "/srv/web" }, repo_allowlist: allow });
 await api("POST", `/accounts/${retired.id}/runner-check`, { ok: true, detail: "checked" }, dev.key);
 const old = await api("POST", "/tasks", { repo: "github.com/acme/web", workspace: "old-job", account: "retired-box", command: ["true"] }, dev.key);
 await api("POST", `/tasks/${old.task.id}/result`, { exit_code: 0, output_tail: "", cost_cents: 0 }, dev.key);
@@ -178,13 +178,11 @@ try {
     const card = (id: string) => evaluate(`document.querySelector('[data-provider=${id}]').innerText`);
     assert.match(await card("vers"), /Paste an API key; it is checked with Vers and stored encrypted\. Paid: runs need --allow-paid\./);
     assert.match(await card("colab"), /signed in with Google/);
-    assert.match(await card("local"), /Made with your first device key/);
-    assert.equal(await evaluate(`document.querySelectorAll('.provider .blurb').length`), 7, "exactly one line per provider");
+    assert.equal(await evaluate(`document.querySelectorAll('.provider .blurb').length`), 6, "exactly one line per provider, no Local card");
     assert.equal(await evaluate(`document.querySelectorAll('.tag, .reqs').length`), 0, "no capability chips or requirement lists");
-    assert.equal(await evaluate(`!!document.querySelector('[data-add=local]')`), false, "Local is made automatically");
+    assert.equal(await evaluate(`!!document.querySelector('[data-provider=local], [data-account=laptop]')`), false, "no Local card (Local is made automatically)");
     const row = (n: string) => `document.querySelector('[data-account="${n}"]')`;
     const state = (n: string) => evaluate(`${row(n)}.dataset.readiness`);
-    assert.equal(await state("laptop"), "ready");
     assert.equal(await state("buildbox-with-a-long-name"), "ready");
     assert.equal(await state("vers-personal"), "disabled");
     assert.equal(await state("boat-revoked"), "error");
@@ -204,7 +202,7 @@ try {
     assert.equal(await evaluate(`${row("colab-research")}.querySelector('[data-cost]').innerText`), "unknown spent · $0.00 reserved · cap none", "uncapped paid spend is unknown, not $0");
     assert.equal(await evaluate(`${row("vers-work")}.querySelector('[data-cost]').innerText`), "$0.00 spent · $0.00 reserved · cap $25.00");
     report.push(`${vp.name}/accounts: one line per provider, readiness (ready/needs_setup/disabled/error), reserved vs cap: ok`);
-    assert.match(await evaluate(`${row("laptop")}.innerText`), /runner device: work-laptop/);
+    assert.match(await evaluate(`${row("buildbox-with-a-long-name")}.innerText`), /runner device: work-laptop/);
 
     // F3 + F5: Reconnect feedback survives the re-render, and focus returns to the button.
     const boatId = await evaluate(`${row("boat-revoked")}.dataset.row`);
@@ -387,13 +385,18 @@ try {
       assert.equal(await evaluate(visibleFields), "name,api_key", `${vp.name}/${p}: Name and API key only`);
       assert.equal(await evaluate(`document.querySelector('#acc details.advanced').open`), false);
       if (p === "vers") writeFileSync(join(OUT, `${vp.name}-add-vers-modal.png`), Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
-      if (p !== "vers") await evaluate(`document.querySelector('#modal').close()`);
+      if (p !== "vers") {
+        // Esc / Cancel: a typed key is gone from the page once the dialog closes.
+        await evaluate(`(() => { document.querySelector('#acc').api_key.value = 'typed-then-cancelled-key'; document.querySelector('#modal').close(); })()`);
+        assert.equal(await evaluate(`document.querySelector('#modal').innerHTML.trim() + [...document.querySelectorAll('input')].map((i) => i.value).join('')`).then((x: string) => x.includes("typed-then-cancelled-key")), false, `${vp.name}/${p}: key wiped on close`);
+      }
     }
     // Vers: paste a key, nothing else; the Worker names it and picks the only computer.
     const versName = `acme-ui${vp.name === "mobile" ? "-m" : ""}`;
     await evaluate(`(() => { const f = document.querySelector('#acc'); f.name.value = '${vp.name === "mobile" ? versName : ""}'; f.api_key.value = '${VERS_UI_KEY}'; f.requestSubmit(); })()`);
     await waitFor(`!document.querySelector('#modal').open && !!${row(versName)}`);
     assert.equal(await state(versName), "ready");
+    assert.equal(await evaluate(`document.querySelectorAll('#modal input[name=api_key]').length`), 0, "the pasted key's input is gone after Save");
     const versRow = await evaluate(`${row(versName)}.innerText`);
     assert.match(versRow, /org acme-ui · owner@example\.test · key "dashboard"/);
     assert.match(versRow, /API key …9876/);

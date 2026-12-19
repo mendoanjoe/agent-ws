@@ -137,7 +137,6 @@ const colabLogin = (id) => `CLOUDSDK_CONFIG=~/.agent-ws/colab/${id}/gcloud gclou
 
 /** One short line per provider card. */
 function blurb(m) {
-  if (m.id === "local") return "Runs on the device that asks. Free. Made with your first device key; allow repos with Edit.";
   if (m.id === "colab") return "Runs on your Colab session from your device, signed in with Google. Paid: runs need --allow-paid.";
   if (m.id === "ssh") return "Runs over ssh from your device; keys never leave it.";
   return h`Paste an API key; it is checked with ${m.name} and stored encrypted. Paid: runs need --allow-paid.`;
@@ -228,6 +227,16 @@ function readAccountForm(el, a = {}) {
  */
 function openModal(tpl, onSubmit, opener = document.activeElement?.dataset?.focusKey) {
   render(modal, tpl);
+  // Every way out (Save, Cancel, Esc) blanks a pasted API key and empties the dialog,
+  // so the key does not stay in the page.
+  modal.addEventListener(
+    "close",
+    () => {
+      modal.querySelectorAll("input[name=api_key]").forEach((i) => (i.value = ""));
+      render(modal, h``);
+    },
+    { once: true },
+  );
   modal.showModal();
   // The opener may have been re-rendered while open (a 409 refreshes the list): find it again.
   modal.querySelector("#cancel")?.addEventListener("click", () => {
@@ -284,11 +293,11 @@ async function accountsView() {
   const repos = defaultRepos(accounts, workspaces);
   render(main, h`<h1>Providers</h1>
     <p class="muted">Accounts are rows in D1: add or change them here without a redeploy. Paid accounts only run with <code>--allow-paid</code>.</p>
-    ${catalog.map((m) => {
+    ${catalog.filter((m) => m.id !== "local").map((m) => {
       const mine = accounts.filter((a) => a.provider_id === m.id);
       return h`<section class="card provider" data-provider="${m.id}">
         <div class="row between"><h2>${m.name}</h2>
-          ${m.id === "local" ? "" : h`<button data-add="${m.id}">Add account</button>`}</div>
+          <button data-add="${m.id}">Add account</button></div>
         <p class="muted blurb">${blurb(m)}</p>
         ${mine.length ? h`<table class="cards"><thead><tr><th>Account</th><th>Readiness</th><th>Prio</th><th>Limits</th><th>Cost</th><th>Repos</th><th></th></tr></thead><tbody>
           ${mine.map((a) => {
@@ -307,7 +316,7 @@ async function accountsView() {
             <td data-label="Limits">${a.max_concurrency} at once · ${a.daily_job_limit ?? "∞"}/day</td>
             <td data-label="Cost">${costLine(a)}</td>
             <td data-label="Repos">${a.repo_allowlist.length ? a.repo_allowlist.join(", ") : h`<span class="warn">none allowed</span>`}</td>
-            <td class="actions">${m.id === "local" ? "" : h`<button data-verify="${a.id}" data-focus-key="verify:${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>`}
+            <td class="actions"><button data-verify="${a.id}" data-focus-key="verify:${a.id}">${a.status === "error" ? "Reconnect" : "Verify"}</button>
               <button class="secondary" data-toggle="${a.id}" data-on="${a.enabled ? 0 : 1}" data-focus-key="toggle:${a.id}">${a.enabled ? "Disable" : "Enable"}</button>
               <button class="secondary" data-edit="${a.id}" data-focus-key="edit:${a.id}">Edit</button>
               <button class="danger" data-del="${a.id}" data-focus-key="del:${a.id}">Delete</button></td></tr>`;

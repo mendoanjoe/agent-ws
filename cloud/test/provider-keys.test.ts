@@ -94,7 +94,8 @@ test("api_key: a rejected key saves nothing; bad input is refused", async () => 
   const o = await ownerApp({ PROVIDER_KEY_ENCRYPTION_KEY: MASTER }, v.fetcher);
   const r = await o.as("POST", "/accounts", { provider_id: "vers", api_key: "vers_wrong_key_123456" });
   assert.equal(r.status, 400);
-  assert.match(r.body.error, /Vers did not accept the key .*HTTP 401.*nothing was saved/);
+  assert.equal(r.body.error, "Vers rejected this key (HTTP 401): check the key and try again. Nothing was saved.");
+  assert.doesNotMatch(r.body.error, /reconnect/, "Add/Edit wording, not the Reconnect hint");
   assert.equal(dump(o), "[]");
   assert.equal((await o.as("POST", "/accounts", { provider_id: "local", name: "l", api_key: KEY })).status, 400, "local runners take no key");
   assert.equal((await o.as("POST", "/accounts", { provider_id: "vers", api_key: KEY, secret_ref: "VERS_KEY_WORK" })).status, 400, "not both");
@@ -192,4 +193,11 @@ test("a run whose stored key cannot be read fails with the reason and sends noth
 test("dashboard: the API key input asks password managers not to fill the dashboard password", () => {
   const app = readFileSync(new URL("../../dashboard/app.js", import.meta.url), "utf8");
   assert.match(app, /<input name="api_key" type="password" autocomplete="new-password"/);
+});
+
+test("dashboard: closing any dialog blanks a pasted key; no Local card", () => {
+  const app = readFileSync(new URL("../../dashboard/app.js", import.meta.url), "utf8");
+  const open = app.slice(app.indexOf("function openModal"), app.indexOf("modal.showModal()", app.indexOf("function openModal")));
+  assert.match(open, /addEventListener\(\s*"close"[\s\S]*input\[name=api_key\][\s\S]*i\.value = ""[\s\S]*render\(modal, h``\)/, "wired before the dialog opens");
+  assert.match(app, /catalog\.filter\(\(m\) => m\.id !== "local"\)/);
 });

@@ -65,8 +65,10 @@ node dev/disconnect-check.ts   # workerd: a client drops mid managed exec, with 
    - Colab: a name, then the one command that signs this account in with Google on the
      device (the same one `agent-ws doctor` prints). Then set the session name in Edit.
    - Custom SSH: name, host and remote directory.
-   - Local: none. The first device key makes one `local` account, ready at once; a local
-     run happens on whichever device asks. Its allowlist starts empty (see below).
+   - Local: no card in the dashboard. The first device key makes one `local` account,
+     ready at once; a local run happens on whichever device asks. Its allowlist starts
+     empty (see below); to allow local runs, set it through the API
+     (`PATCH /api/v1/accounts/<id>` with `repo_allowlist`).
    - Repo allowlist (`github.com/owner/repo` or `github.com/owner/*`; an empty list allows
      nothing). The Add form prefills it with the repos the owner already allows on enabled
      accounts plus repos already run through agent-ws (exact repos, minus those an
