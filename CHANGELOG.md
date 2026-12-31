@@ -41,6 +41,8 @@ All notable changes to agent-ws are listed here. The format follows
 - **`drop` and `gc` unregistered other worktrees**: they no longer run a repository-wide `git worktree prune`, which also forgot every worktree whose folder was missing at that moment, for example on an unplugged disk. They forget only their own workspaces.
 - **`drop` and `prune` deleted branches still needed**: they now keep a workspace's branch when no other branch, remote branch or tag holds its commit, and `drop` keeps it when the workspace folder was already removed by something else. Delete such a branch with `git branch -D`.
 - **A failed `spawn --branch` lost commits**: it now deletes the branch only when it made it and nothing was committed to it, so commits of a failing `post_spawn` hook stay.
+- **A failing `post-checkout` hook left the new branch behind**: when Git makes the branch of `spawn --branch` but the hook fails the switch, the undone spawn now deletes that branch too, so the name is free again.
+- **Worktrees made inside a workspace stayed registered after `drop`** (for example `.claude/worktrees/x`), so Git refused to delete their branches: `gc` now forgets them once the workspace's folder and record are gone. Locked ones stay.
 
 ## [0.4.0] - 2026-11-06
 

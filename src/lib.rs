@@ -1298,8 +1298,16 @@ impl Repo {
         let mut finish = || -> Result<()> {
             if let Some(b) = &opts.branch {
                 let head = git::line(&meta.path, &["rev-parse", "HEAD"])?;
-                git::run(&meta.path, &["switch", "-q", "-c", b])?;
-                made_at = Some(head);
+                let switched = git::run(&meta.path, &["switch", "-q", "-c", b]);
+                // A failing post-checkout hook fails the switch after Git
+                // made the branch; HEAD, detached until now, is then on it.
+                if switched.is_ok()
+                    || git::line(&meta.path, &["symbolic-ref", "-q", "HEAD"])
+                        .is_ok_and(|on| on == format!("refs/heads/{b}"))
+                {
+                    made_at = Some(head);
+                }
+                switched?;
             }
             self.run_hooks("post_spawn", &hooks, &meta)?;
             meta.state = ready();
@@ -2046,7 +2054,8 @@ impl Repo {
     }
 
     /// Forget the registrations of workspace folders that are gone and that
-    /// no record names; they would block a new spawn of the same name.
+    /// no record names, and of worktrees made inside them; they would block a
+    /// new spawn of the same name and deleting the inner worktree's branch.
     /// Worktrees outside `ws` are not ours to forget.
     fn unregister_lost(&self) -> Result<()> {
         let ws = self.dir.join("ws");
@@ -2055,16 +2064,20 @@ impl Repo {
         // Read after the list: a spawn writes its record before it registers.
         let refs = self.referenced();
         for line in list.lines() {
-            let Some(name) = line
-                .strip_prefix("worktree ")
-                .and_then(|p| Path::new(p).strip_prefix(&real).ok())
+            let Some(path) = line.strip_prefix("worktree ").map(Path::new) else {
+                continue;
+            };
+            // The workspace folder it is, or is inside of.
+            let Some(name) = path
+                .strip_prefix(&real)
+                .ok()
+                .and_then(|p| p.components().next())
             else {
                 continue;
             };
-            let path = ws.join(name);
-            if self.owns(&path) && !refs.contains(&path) {
-                // Does nothing while the folder exists.
-                self.unregister(&path)?;
+            let top = ws.join(name);
+            if self.owns(&top) && !refs.contains(&top) && top.symlink_metadata().is_err() {
+                self.unregister(path)?;
             }
         }
         Ok(())
@@ -5581,6 +5594,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_switch_deletes_the_branch_it_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = symlink_repo(tmp.path());
+        let hook = repo.root.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        // Fails on a branch checkout only: `spawn` first checks out files.
+        std::fs::write(&hook, "#!/bin/sh\n[ \"$3\" = 0 ]\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = repo.spawn(&SpawnOpts {
+            name: "w1".into(),
+            branch: Some("b1".into()),
+            ..Default::default()
+        });
+        let err = format!("{:#}", err.err().unwrap());
+        assert!(err.contains("undone") && err.contains("switch"), "{err}");
+        assert_eq!(repo.branch_tip("b1"), None);
+    }
+
+    #[test]
     fn gc_unregisters_lost_workspaces_but_no_other_worktrees() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = symlink_repo(tmp.path());
@@ -5602,5 +5635,33 @@ mod tests {
         assert!(spawn.is_ok(), "{:#}", spawn.err().unwrap());
         std::fs::rename(&unplugged, &disk).unwrap();
         assert!(git::run(&disk, &["status"]).is_ok(), "still registered");
+    }
+
+    #[test]
+    fn gc_unregisters_lost_worktrees_inside_a_lost_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        let add = |path: &Path, branch: &str| {
+            let p = path.to_str().unwrap();
+            git::run(&repo.root, &["worktree", "add", "-q", "-b", branch, p]).unwrap();
+        };
+        let ws = plain_workspace(&repo, "w1", "b1", "main");
+        add(&ws.join(".claude/worktrees/x"), "inner");
+        // Missing as well, but its workspace is still there.
+        let ws2 = plain_workspace(&repo, "w2", "b2", "main");
+        add(&ws2.join("x"), "kept");
+        std::fs::rename(ws2.join("x"), tmp.path().join("x")).unwrap();
+        // On a disk that is not mounted right now.
+        let disk = tmp.path().join("disk");
+        add(&disk, "other");
+        std::fs::rename(&disk, tmp.path().join("unplugged")).unwrap();
+
+        repo.drop("w1").unwrap();
+        repo.gc(false).unwrap();
+        // Git refuses to delete the branch of a registered worktree.
+        let delete = |b| git::run(&repo.root, &["branch", "-q", "-D", b]);
+        assert!(delete("inner").is_ok(), "still registered");
+        assert!(delete("kept").is_err(), "w2 still exists");
+        assert!(delete("other").is_err(), "not in a workspace");
     }
 }
