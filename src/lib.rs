@@ -1492,6 +1492,25 @@ impl Repo {
         .ok()
     }
 
+    /// Whether another branch, a remote branch or a tag also holds the tip
+    /// of `branch`, so that deleting it loses no commit.
+    fn held_elsewhere(&self, branch: &str) -> bool {
+        git::line(
+            &self.root,
+            &[
+                "rev-list",
+                "-1",
+                &format!("refs/heads/{branch}"),
+                "--not",
+                &format!("--exclude={branch}"),
+                "--branches",
+                "--remotes",
+                "--tags",
+            ],
+        )
+        .is_ok_and(|commit| commit.is_empty())
+    }
+
     fn try_claim_entry(
         &self,
         o: &SpawnOpts,
@@ -2782,6 +2801,7 @@ impl Repo {
             let own_branch = || {
                 if !m.branch.is_empty()
                     && self.branch_tip(&m.branch).as_deref() == Some(head.as_str())
+                    && self.held_elsewhere(&m.branch)
                 {
                     m.branch.clone()
                 } else {
@@ -2851,7 +2871,8 @@ impl Repo {
         if !o.dry_run {
             for p in &pruned {
                 self.drop(&p.name)?;
-                if !p.branch.is_empty() {
+                // Again: an earlier one of this loop may have held its commit.
+                if !p.branch.is_empty() && self.held_elsewhere(&p.branch) {
                     let _ = git::run(&self.root, &["branch", "-q", "-D", &p.branch]);
                 }
             }
@@ -3484,6 +3505,9 @@ impl Repo {
     }
 
     fn drop_meta(&self, m: &Meta) -> Result<()> {
+        // Whoever removed the folder without agent-ws also decided about the
+        // branch, so one that is still there was kept on purpose.
+        let had_folder = m.path.symlink_metadata().is_ok();
         self.discard(&m.path)?;
         std::fs::remove_file(self.meta_path(&m.name))?;
         let _ = std::fs::remove_file(self.run_path(&m.name));
@@ -3492,8 +3516,13 @@ impl Repo {
         if snaps_dir.exists() {
             let _ = self.trash_path(&snaps_dir, &format!("snaps-{}", m.name));
         }
-        // The branch `spawn --branch` made holds nothing until it moves.
-        if !m.branch.is_empty() && self.branch_tip(&m.branch).as_deref() == Some(m.base.as_str()) {
+        // The branch `spawn --branch` made holds nothing until it moves,
+        // unless the branch it started from is gone.
+        if had_folder
+            && !m.branch.is_empty()
+            && self.branch_tip(&m.branch).as_deref() == Some(m.base.as_str())
+            && self.held_elsewhere(&m.branch)
+        {
             let _ = git::run(&self.root, &["branch", "-q", "-D", &m.branch]);
         }
         // Finish deletes that an earlier killed process left in the trash.
@@ -5381,5 +5410,49 @@ mod tests {
             git::line(&disk, &["branch", "--show-current"]).unwrap(),
             "other"
         );
+    }
+
+    #[test]
+    fn drop_keeps_branches_somebody_may_still_need() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        // Nothing on it that `main` lacks: goes with the workspace.
+        plain_workspace(&repo, "w1", "empty", "main");
+        repo.drop("w1").unwrap();
+        assert_eq!(repo.branch_tip("empty"), None);
+
+        // Somebody removed the checkout and kept the branch.
+        for name in ["w2", "w3"] {
+            let ws = plain_workspace(&repo, name, &format!("kept-{name}"), "main");
+            let ws = ws.to_str().unwrap();
+            git::run(&repo.root, &["worktree", "remove", "--force", ws]).unwrap();
+        }
+        repo.drop("w2").unwrap();
+        assert!(repo.branch_tip("kept-w2").is_some());
+        assert_eq!(repo.gc(false).unwrap().missing, ["w3"]);
+        assert!(repo.branch_tip("kept-w3").is_some());
+
+        // Stacked on a branch that is gone: these two alone hold its commit.
+        let args = ["commit-tree", "-p", "main", "-m", "parent", "main^{tree}"];
+        let parent = git::line(&repo.root, &args).unwrap();
+        plain_workspace(&repo, "w4", "stacked-a", &parent);
+        plain_workspace(&repo, "w5", "stacked-b", &parent);
+        repo.drop("w4").unwrap();
+        assert_eq!(repo.branch_tip("stacked-a"), None, "stacked-b has it too");
+        repo.drop("w5").unwrap();
+        assert_eq!(repo.branch_tip("stacked-b").as_ref(), Some(&parent));
+
+        // `prune` drops an unused workspace, but keeps such a branch as well.
+        plain_workspace(&repo, "w6", "stacked-c", &parent);
+        git::run(&repo.root, &["branch", "-q", "-D", "stacked-b"]).unwrap();
+        let p = repo
+            .prune(&PruneOpts {
+                base: Some("main".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(p.pruned[0].name, "w6");
+        assert_eq!(p.pruned[0].branch, "", "the report says it stays");
+        assert_eq!(repo.branch_tip("stacked-c"), Some(parent));
     }
 }

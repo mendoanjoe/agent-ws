@@ -39,6 +39,7 @@ All notable changes to agent-ws are listed here. The format follows
 - **Filesystem, Git, Config & Hooks**: Normalized symlink targets in `scan` to block `strip_prefix` traversal and check `is_secret` on symlinks; tightened streaming PEM certificate validation in `only_certificates`; made `relink` atomic; fixed `clone_tree` permission/mtime ordering on read-only directories; removed `FIEMAP_FLAG_SYNC` and guarded `FIEMAP` extent overflow/zero-length loops; added `check_rev` and `--end-of-options` guards across `git.rs` and `main.rs`; added 1 MiB cap and semantic validation to `.agent-ws.toml`; made Claude Code settings reads/writes symlink-safe and atomic while preserving sibling hooks.
 - **Desktop app & UI**: Tightened CSP and `open_with` allowlist/path validation; made tray initialization non-fatal; fixed `refresh()`, `loadDiff()`, and `loadLog()` async staleness races, modal re-entry/double-submit bugs, and keyboard/ARIA accessibility.
 - **`drop` unregistered other worktrees**: dropping or landing a workspace no longer runs a repository-wide `git worktree prune`, which also forgot every worktree whose folder was missing at that moment, for example on an unplugged disk. `gc` still runs it.
+- **`drop` and `prune` deleted branches still needed**: they now keep a workspace's branch when no other branch, remote branch or tag holds its commit, and `drop` keeps it when the workspace folder was already removed by something else. Delete such a branch with `git branch -D`.
 
 ## [0.4.0] - 2026-11-06
 
