@@ -2054,7 +2054,8 @@ impl Repo {
     }
 
     /// Forget the registrations of workspace folders that are gone and that
-    /// no record names; they would block a new spawn of the same name.
+    /// no record names, and of worktrees made inside them; they would block a
+    /// new spawn of the same name and deleting the inner worktree's branch.
     /// Worktrees outside `ws` are not ours to forget.
     fn unregister_lost(&self) -> Result<()> {
         let ws = self.dir.join("ws");
@@ -2063,16 +2064,20 @@ impl Repo {
         // Read after the list: a spawn writes its record before it registers.
         let refs = self.referenced();
         for line in list.lines() {
-            let Some(name) = line
-                .strip_prefix("worktree ")
-                .and_then(|p| Path::new(p).strip_prefix(&real).ok())
+            let Some(path) = line.strip_prefix("worktree ").map(Path::new) else {
+                continue;
+            };
+            // The workspace folder it is, or is inside of.
+            let Some(name) = path
+                .strip_prefix(&real)
+                .ok()
+                .and_then(|p| p.components().next())
             else {
                 continue;
             };
-            let path = ws.join(name);
-            if self.owns(&path) && !refs.contains(&path) {
-                // Does nothing while the folder exists.
-                self.unregister(&path)?;
+            let top = ws.join(name);
+            if self.owns(&top) && !refs.contains(&top) && top.symlink_metadata().is_err() {
+                self.unregister(path)?;
             }
         }
         Ok(())
@@ -5630,5 +5635,33 @@ mod tests {
         assert!(spawn.is_ok(), "{:#}", spawn.err().unwrap());
         std::fs::rename(&unplugged, &disk).unwrap();
         assert!(git::run(&disk, &["status"]).is_ok(), "still registered");
+    }
+
+    #[test]
+    fn gc_unregisters_lost_worktrees_inside_a_lost_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        let add = |path: &Path, branch: &str| {
+            let p = path.to_str().unwrap();
+            git::run(&repo.root, &["worktree", "add", "-q", "-b", branch, p]).unwrap();
+        };
+        let ws = plain_workspace(&repo, "w1", "b1", "main");
+        add(&ws.join(".claude/worktrees/x"), "inner");
+        // Missing as well, but its workspace is still there.
+        let ws2 = plain_workspace(&repo, "w2", "b2", "main");
+        add(&ws2.join("x"), "kept");
+        std::fs::rename(ws2.join("x"), tmp.path().join("x")).unwrap();
+        // On a disk that is not mounted right now.
+        let disk = tmp.path().join("disk");
+        add(&disk, "other");
+        std::fs::rename(&disk, tmp.path().join("unplugged")).unwrap();
+
+        repo.drop("w1").unwrap();
+        repo.gc(false).unwrap();
+        // Git refuses to delete the branch of a registered worktree.
+        let delete = |b| git::run(&repo.root, &["branch", "-q", "-D", b]);
+        assert!(delete("inner").is_ok(), "still registered");
+        assert!(delete("kept").is_err(), "w2 still exists");
+        assert!(delete("other").is_err(), "not in a workspace");
     }
 }

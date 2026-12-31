@@ -322,7 +322,8 @@ atomically via temp file + `sync_all` + `rename`.
   `rm -rf` in its own process group, so closing the terminal does not stop
   it. Each `drop` restarts deletes older than 10 minutes. `drop` and `gc`
   unregister only their own worktrees; others whose folder is missing, for
-  example on an unplugged disk, stay registered. The branch `spawn --branch` made goes with
+  example on an unplugged disk, stay registered. `gc` also unregisters
+  worktrees made inside a workspace that is gone. The branch `spawn --branch` made goes with
   the workspace only while it never moved and another branch, remote branch or
   tag holds its commit. It stays when the folder was already gone: whoever
   removed that kept the branch. Delete it with `git branch -D`.
