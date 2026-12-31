@@ -320,7 +320,9 @@ atomically via temp file + `sync_all` + `rename`.
   to commit.
 - `drop` renames the tree into `.trash` and deletes it with a background
   `rm -rf` in its own process group, so closing the terminal does not stop
-  it. Each `drop` restarts deletes older than 10 minutes.
+  it. Each `drop` restarts deletes older than 10 minutes. It unregisters only
+  its own worktree; other worktrees whose folder is missing, for example on an
+  unplugged disk, stay registered.
 - Spawning stops below 2 GB of free disk (configurable) and warns below
   10 GB, from 20 workspaces (`warn_workspaces`), or when total private disk use
   exceeds `max_private_gb`.
@@ -393,9 +395,9 @@ merged or never moved.
 
 - Spawn, land, drop and pool fills are safe in parallel. A spawn claims its
   name with an atomic temp-file + `hard_link` create before any work, so
-  same-name spawns have exactly one winner. `git worktree add` and `git
-  worktree prune` take turns (`flock` on `worktrees.lock`): `prune` deletes
-  `.git/worktrees` once it is empty, and a parallel prune or add would then
+  same-name spawns have exactly one winner. `git worktree add`, `remove` and
+  `prune` take turns (`flock` on `worktrees.lock`): the last two delete
+  `.git/worktrees` once it is empty, and a parallel one or an add would then
   fail.
 - Records of work in progress store the pid and the process start time.
   `gc` removes spawns, pool fills and pool claims whose process died

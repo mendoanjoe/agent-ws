@@ -1978,7 +1978,29 @@ impl Repo {
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ws");
         self.trash_path(path, name)?;
-        self.worktree(&["prune"])?;
+        self.unregister(path)
+    }
+
+    /// Forget the worktree registration of `path`, whose folder is gone. Not
+    /// `git worktree prune`: that also forgets every other worktree whose
+    /// folder is missing right now, such as one on an unplugged disk.
+    fn unregister(&self, path: &Path) -> Result<()> {
+        // Git lists real paths; the folder itself is no longer there to resolve.
+        let real = match (path.parent().map(Path::canonicalize), path.file_name()) {
+            (Some(Ok(dir)), Some(name)) => dir.join(name),
+            _ => path.to_path_buf(),
+        };
+        let real = real.to_string_lossy();
+        let list = self.worktree(&["list", "--porcelain"])?;
+        let registered = list.split("\n\n").any(|entry| {
+            let mut lines = entry.lines();
+            lines.next().and_then(|l| l.strip_prefix("worktree ")) == Some(&*real)
+                // A locked one stays registered, as with `prune`.
+                && !lines.any(|l| l == "locked" || l.starts_with("locked "))
+        });
+        if registered {
+            self.worktree(&["remove", "--force", &real])?;
+        }
         Ok(())
     }
 
@@ -2007,8 +2029,8 @@ impl Repo {
     }
 
     /// Run `git worktree <args>` in the source repository, one agent-ws
-    /// process at a time. `prune` deletes `.git/worktrees` once it is empty,
-    /// and Git 2.56 dies with "Invalid path" when a parallel prune or `add`
+    /// process at a time. `remove` and `prune` delete an empty `.git/worktrees`,
+    /// and Git 2.56 dies with "Invalid path" when a parallel one or an `add`
     /// is still using it, so parallel lands and drops failed after doing
     /// their work. The `flock` goes away with the process, so a crash cannot
     /// leave it held.
@@ -5314,5 +5336,50 @@ mod tests {
         assert!(p.kept.iter().any(|k| k.name == "dirty"));
         assert!(p.kept.iter().any(|k| k.name == "small"));
         assert!(small.path.exists() && dirty.path.exists());
+    }
+
+    /// A workspace on its own new branch at `base`, made with plain Git so
+    /// that it needs no reflinks.
+    fn plain_workspace(repo: &Repo, name: &str, branch: &str, base: &str) -> PathBuf {
+        let path = repo.dir.join("ws").join(name);
+        let p = path.to_str().unwrap();
+        git::run(
+            &repo.root,
+            &["worktree", "add", "-q", "-b", branch, p, base],
+        )
+        .unwrap();
+        let base = git::line(&path, &["rev-parse", "HEAD"]).unwrap();
+        repo.adopt(name, &path, &base).unwrap();
+        let mut m = repo.meta(name).unwrap();
+        m.branch = branch.into();
+        write_record(&repo.meta_path(name), &m, false).unwrap();
+        path
+    }
+
+    #[test]
+    fn drop_unregisters_only_its_own_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        // A worktree of the user on a disk that is not mounted right now.
+        let disk = repo.root.with_file_name("disk");
+        let unplugged = repo.root.with_file_name("unplugged");
+        let p = disk.to_str().unwrap();
+        git::run(&repo.root, &["worktree", "add", "-q", "-b", "other", p]).unwrap();
+        std::fs::rename(&disk, &unplugged).unwrap();
+        plain_workspace(&repo, "w1", "b1", "main");
+        // Its folder is already gone, but Git still lists it.
+        let w2 = plain_workspace(&repo, "w2", "b2", "main");
+        std::fs::remove_dir_all(w2).unwrap();
+
+        repo.drop("w1").unwrap();
+        repo.drop("w2").unwrap();
+        let list = git::run(&repo.root, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!list.contains("/ws/w"), "{list}");
+        assert!(list.contains(&format!("worktree {p}\n")), "{list}");
+        std::fs::rename(&unplugged, &disk).unwrap();
+        assert_eq!(
+            git::line(&disk, &["branch", "--show-current"]).unwrap(),
+            "other"
+        );
     }
 }

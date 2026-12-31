@@ -1477,7 +1477,7 @@ fn r6_worktree_registry_changes_take_turns() {
         .unwrap();
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     let mut child = bin(&e, &[]).args(["drop", "w"]).spawn().unwrap();
-    // `drop` renames `ws/w` into `.trash` right before calling `worktree prune`
+    // `drop` renames `ws/w` into `.trash` right before unregistering it
     // (which waits on `worktrees.lock`), so polling `!ws.exists()` proves the
     // child actually started and reached the lock.
     for _ in 0..200 {
