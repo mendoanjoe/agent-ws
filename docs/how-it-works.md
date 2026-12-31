@@ -320,9 +320,9 @@ atomically via temp file + `sync_all` + `rename`.
   to commit.
 - `drop` renames the tree into `.trash` and deletes it with a background
   `rm -rf` in its own process group, so closing the terminal does not stop
-  it. Each `drop` restarts deletes older than 10 minutes. It unregisters only
-  its own worktree; other worktrees whose folder is missing, for example on an
-  unplugged disk, stay registered. The branch `spawn --branch` made goes with
+  it. Each `drop` restarts deletes older than 10 minutes. `drop` and `gc`
+  unregister only their own worktrees; others whose folder is missing, for
+  example on an unplugged disk, stay registered. The branch `spawn --branch` made goes with
   the workspace only while it never moved and another branch, remote branch or
   tag holds its commit. It stays when the folder was already gone: whoever
   removed that kept the branch. Delete it with `git branch -D`.
@@ -399,9 +399,9 @@ commit.
 
 - Spawn, land, drop and pool fills are safe in parallel. A spawn claims its
   name with an atomic temp-file + `hard_link` create before any work, so
-  same-name spawns have exactly one winner. `git worktree add`, `remove` and
-  `prune` take turns (`flock` on `worktrees.lock`): the last two delete
-  `.git/worktrees` once it is empty, and a parallel one or an add would then
+  same-name spawns have exactly one winner. `git worktree add` and
+  `remove` take turns (`flock` on `worktrees.lock`): `remove` deletes
+  `.git/worktrees` once it is empty, and a parallel remove or add would then
   fail.
 - Records of work in progress store the pid and the process start time.
   `gc` removes spawns, pool fills and pool claims whose process died
@@ -438,7 +438,7 @@ tmp/                     index copies for snapshots and staging dirs, cleaned af
 .trash/                  trees being deleted in the background
 pool.json, pool.lock     pool target and fill lock
 slots.lock               port slot assignment
-worktrees.lock           git worktree add and prune take turns
+worktrees.lock           git worktree add and remove take turns
 trusted-hooks.json       the hooks `agent-ws trust` approved
 auto-prune.stamp         when the background prune last ran
 ```

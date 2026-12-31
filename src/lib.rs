@@ -2045,6 +2045,31 @@ impl Repo {
         Ok(())
     }
 
+    /// Forget the registrations of workspace folders that are gone and that
+    /// no record names; they would block a new spawn of the same name.
+    /// Worktrees outside `ws` are not ours to forget.
+    fn unregister_lost(&self) -> Result<()> {
+        let ws = self.dir.join("ws");
+        let real = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+        let list = self.worktree(&["list", "--porcelain"])?;
+        // Read after the list: a spawn writes its record before it registers.
+        let refs = self.referenced();
+        for line in list.lines() {
+            let Some(name) = line
+                .strip_prefix("worktree ")
+                .and_then(|p| Path::new(p).strip_prefix(&real).ok())
+            else {
+                continue;
+            };
+            let path = ws.join(name);
+            if self.owns(&path) && !refs.contains(&path) {
+                // Does nothing while the folder exists.
+                self.unregister(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     fn trash_pid_path(&self, trash_name: &str) -> PathBuf {
         self.scratch().join(format!("rm-{trash_name}.pid"))
     }
@@ -2070,8 +2095,8 @@ impl Repo {
     }
 
     /// Run `git worktree <args>` in the source repository, one agent-ws
-    /// process at a time. `remove` and `prune` delete an empty `.git/worktrees`,
-    /// and Git 2.56 dies with "Invalid path" when a parallel one or an `add`
+    /// process at a time. `remove` deletes `.git/worktrees` once it is empty,
+    /// and Git 2.56 dies with "Invalid path" when a parallel `remove` or `add`
     /// is still using it, so parallel lands and drops failed after doing
     /// their work. The `flock` goes away with the process, so a crash cannot
     /// leave it held.
@@ -2335,7 +2360,7 @@ impl Repo {
             self.sweep_leftovers();
         }
         if !dry_run && self.dir.exists() {
-            self.worktree(&["prune"])?;
+            self.unregister_lost()?;
         }
         report.orphans.sort();
         report.adopted.sort();
@@ -5553,5 +5578,29 @@ mod tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let taken = fail("exit 1", "taken");
         assert!(taken.is_some(), "not made by this spawn");
+    }
+
+    #[test]
+    fn gc_unregisters_lost_workspaces_but_no_other_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = symlink_repo(tmp.path());
+        let disk = repo.root.with_file_name("disk");
+        let unplugged = repo.root.with_file_name("unplugged");
+        let p = disk.to_str().unwrap();
+        git::run(&repo.root, &["worktree", "add", "-q", "-b", "other", p]).unwrap();
+        std::fs::rename(&disk, &unplugged).unwrap();
+        // A corrupt record of a missing folder: only Git still knows the path.
+        let ws = plain_workspace(&repo, "w1", "b1", "main");
+        std::fs::remove_dir_all(ws).unwrap();
+        std::fs::write(repo.meta_path("w1"), "{").unwrap();
+
+        assert_eq!(repo.gc(false).unwrap().corrupt, ["w1"]);
+        let spawn = repo.spawn(&SpawnOpts {
+            name: "w1".into(),
+            ..Default::default()
+        });
+        assert!(spawn.is_ok(), "{:#}", spawn.err().unwrap());
+        std::fs::rename(&unplugged, &disk).unwrap();
+        assert!(git::run(&disk, &["status"]).is_ok(), "still registered");
     }
 }
