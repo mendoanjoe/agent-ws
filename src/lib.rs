@@ -2004,13 +2004,19 @@ impl Repo {
     /// `git worktree prune`: that also forgets every other worktree whose
     /// folder is missing right now, such as one on an unplugged disk.
     fn unregister(&self, path: &Path) -> Result<()> {
+        // One lock for all steps; `git worktree add` waits for it too, and
+        // `remove --force` would delete a folder that is there again.
+        let _lock = lock_file(&self.dir.join("worktrees.lock"))?;
+        if path.symlink_metadata().is_ok() {
+            return Ok(());
+        }
         // Git lists real paths; the folder itself is no longer there to resolve.
         let real = match (path.parent().map(Path::canonicalize), path.file_name()) {
             (Some(Ok(dir)), Some(name)) => dir.join(name),
             _ => path.to_path_buf(),
         };
         let real = real.to_string_lossy();
-        let list = self.worktree(&["list", "--porcelain"])?;
+        let list = git::run(&self.root, &["worktree", "list", "--porcelain"])?;
         let registered = list.split("\n\n").any(|entry| {
             let mut lines = entry.lines();
             lines.next().and_then(|l| l.strip_prefix("worktree ")) == Some(&*real)
@@ -2018,7 +2024,7 @@ impl Repo {
                 && !lines.any(|l| l == "locked" || l.starts_with("locked "))
         });
         if registered {
-            self.worktree(&["remove", "--force", &real])?;
+            git::run(&self.root, &["worktree", "remove", "--force", &real])?;
         }
         Ok(())
     }
@@ -5454,5 +5460,16 @@ mod tests {
         assert_eq!(p.pruned[0].name, "w6");
         assert_eq!(p.pruned[0].branch, "", "the report says it stays");
         assert_eq!(repo.branch_tip("stacked-c"), Some(parent));
+    }
+
+    #[test]
+    fn unregister_leaves_an_existing_folder_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        let ws = plain_workspace(&repo, "w1", "b1", "main");
+        std::fs::write(ws.join("work.txt"), "work\n").unwrap();
+        repo.unregister(&ws).unwrap();
+        assert!(ws.join("work.txt").exists());
+        assert!(git::run(&ws, &["status"]).is_ok(), "still registered");
     }
 }
