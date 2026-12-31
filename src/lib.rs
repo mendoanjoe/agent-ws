@@ -1298,8 +1298,16 @@ impl Repo {
         let mut finish = || -> Result<()> {
             if let Some(b) = &opts.branch {
                 let head = git::line(&meta.path, &["rev-parse", "HEAD"])?;
-                git::run(&meta.path, &["switch", "-q", "-c", b])?;
-                made_at = Some(head);
+                let switched = git::run(&meta.path, &["switch", "-q", "-c", b]);
+                // A failing post-checkout hook fails the switch after Git
+                // made the branch; HEAD, detached until now, is then on it.
+                if switched.is_ok()
+                    || git::line(&meta.path, &["symbolic-ref", "-q", "HEAD"])
+                        .is_ok_and(|on| on == format!("refs/heads/{b}"))
+                {
+                    made_at = Some(head);
+                }
+                switched?;
             }
             self.run_hooks("post_spawn", &hooks, &meta)?;
             meta.state = ready();
@@ -5578,6 +5586,26 @@ mod tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let taken = fail("exit 1", "taken");
         assert!(taken.is_some(), "not made by this spawn");
+    }
+
+    #[test]
+    fn failed_switch_deletes_the_branch_it_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = symlink_repo(tmp.path());
+        let hook = repo.root.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        // Fails on a branch checkout only: `spawn` first checks out files.
+        std::fs::write(&hook, "#!/bin/sh\n[ \"$3\" = 0 ]\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = repo.spawn(&SpawnOpts {
+            name: "w1".into(),
+            branch: Some("b1".into()),
+            ..Default::default()
+        });
+        let err = format!("{:#}", err.err().unwrap());
+        assert!(err.contains("undone") && err.contains("switch"), "{err}");
+        assert_eq!(repo.branch_tip("b1"), None);
     }
 
     #[test]
