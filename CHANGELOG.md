@@ -40,6 +40,7 @@ All notable changes to agent-ws are listed here. The format follows
 - **Desktop app & UI**: Tightened CSP and `open_with` allowlist/path validation; made tray initialization non-fatal; fixed `refresh()`, `loadDiff()`, and `loadLog()` async staleness races, modal re-entry/double-submit bugs, and keyboard/ARIA accessibility.
 - **`drop` unregistered other worktrees**: dropping or landing a workspace no longer runs a repository-wide `git worktree prune`, which also forgot every worktree whose folder was missing at that moment, for example on an unplugged disk. `gc` still runs it.
 - **`drop` and `prune` deleted branches still needed**: they now keep a workspace's branch when no other branch, remote branch or tag holds its commit, and `drop` keeps it when the workspace folder was already removed by something else. Delete such a branch with `git branch -D`.
+- **A failed `spawn --branch` lost commits**: it now deletes the branch only when it made it and nothing was committed to it, so commits of a failing `post_spawn` hook stay.
 
 ## [0.4.0] - 2026-11-06
 

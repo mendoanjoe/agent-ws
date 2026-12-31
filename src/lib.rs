@@ -1294,9 +1294,12 @@ impl Repo {
         // The workspace exists from here on; a failure removes it again so
         // that a spawn either fully happens or leaves nothing. Keep state as
         // `creating` until branch checkout and post_spawn hooks finish.
+        let mut made_at = None;
         let mut finish = || -> Result<()> {
             if let Some(b) = &opts.branch {
+                let head = git::line(&meta.path, &["rev-parse", "HEAD"])?;
                 git::run(&meta.path, &["switch", "-q", "-c", b])?;
+                made_at = Some(head);
             }
             self.run_hooks("post_spawn", &hooks, &meta)?;
             meta.state = ready();
@@ -1306,9 +1309,11 @@ impl Repo {
             Ok(())
         };
         if let Err(e) = finish() {
+            // Only a branch this spawn made, and nothing was committed to.
+            let branch = std::mem::take(&mut meta.branch);
             let _ = self.drop_meta(&meta);
-            if let Some(b) = &opts.branch {
-                let _ = git::run(&self.root, &["branch", "-q", "-D", b]);
+            if made_at.is_some() && self.branch_tip(&branch) == made_at {
+                let _ = git::run(&self.root, &["branch", "-q", "-D", &branch]);
             }
             return Err(e.context(format!("spawn of {:?} undone", opts.name)));
         }
@@ -5502,5 +5507,51 @@ mod tests {
             let left = names.iter().filter(|n| repo.branch_tip(n).is_some());
             assert_eq!(left.count(), 1, "round {round}");
         }
+    }
+
+    /// A repository with only a symlink, so that `spawn` needs no reflinks.
+    fn symlink_repo(tmp: &Path) -> Repo {
+        let repo = test_repo(tmp);
+        git::run(&repo.root, &["rm", "-q", "a.txt"]).unwrap();
+        std::os::unix::fs::symlink("nowhere", repo.root.join("link")).unwrap();
+        git::run(&repo.root, &["add", "link"]).unwrap();
+        git::run(&repo.root, &["commit", "-q", "-m", "link"]).unwrap();
+        repo
+    }
+
+    #[test]
+    fn failed_spawn_deletes_only_the_unmoved_branch_it_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = symlink_repo(tmp.path());
+        let mut fail = |hook: &str, name: &str| {
+            repo.config.hooks = Some(config::Hooks {
+                post_spawn: vec![hook.into()],
+                ..Default::default()
+            });
+            repo.trust().unwrap();
+            let err = repo.spawn(&SpawnOpts {
+                name: name.into(),
+                branch: Some(name.into()),
+                ..Default::default()
+            });
+            assert!(format!("{:#}", err.err().unwrap()).contains("undone"));
+            assert!(!repo.meta_path(name).exists());
+            repo.branch_tip(name)
+        };
+        assert_eq!(fail("exit 1", "unmoved"), None);
+        let moved = fail("git commit -q --allow-empty -m hook; exit 1", "moved");
+        assert!(moved.is_some(), "the hook's commit is on it");
+
+        use std::os::unix::fs::PermissionsExt;
+        // Somebody makes the branch after `spawn` checked that it is free.
+        let git_dir = tmp.path().join("repo/.git");
+        let hook = git_dir.join("hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let heads = git_dir.join("refs/heads").display().to_string();
+        let script = format!("#!/bin/sh\nrm \"$0\"; cp '{heads}/main' '{heads}/taken'\n");
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let taken = fail("exit 1", "taken");
+        assert!(taken.is_some(), "not made by this spawn");
     }
 }
