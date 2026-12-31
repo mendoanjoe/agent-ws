@@ -1511,6 +1511,17 @@ impl Repo {
         .is_ok_and(|commit| commit.is_empty())
     }
 
+    /// Delete `branch` unless it alone holds its commit. Check and delete
+    /// share a lock, or parallel drops of two branches on one commit would
+    /// each count on the other.
+    fn delete_held_branch(&self, branch: &str) {
+        if let Ok(_lock) = lock_file(&self.dir.join("worktrees.lock"))
+            && self.held_elsewhere(branch)
+        {
+            let _ = git::run(&self.root, &["branch", "-q", "-D", branch]);
+        }
+    }
+
     fn try_claim_entry(
         &self,
         o: &SpawnOpts,
@@ -2877,9 +2888,8 @@ impl Repo {
         if !o.dry_run {
             for p in &pruned {
                 self.drop(&p.name)?;
-                // Again: an earlier one of this loop may have held its commit.
-                if !p.branch.is_empty() && self.held_elsewhere(&p.branch) {
-                    let _ = git::run(&self.root, &["branch", "-q", "-D", &p.branch]);
+                if !p.branch.is_empty() {
+                    self.delete_held_branch(&p.branch);
                 }
             }
             if clear_pool {
@@ -3527,9 +3537,8 @@ impl Repo {
         if had_folder
             && !m.branch.is_empty()
             && self.branch_tip(&m.branch).as_deref() == Some(m.base.as_str())
-            && self.held_elsewhere(&m.branch)
         {
-            let _ = git::run(&self.root, &["branch", "-q", "-D", &m.branch]);
+            self.delete_held_branch(&m.branch);
         }
         // Finish deletes that an earlier killed process left in the trash.
         self.sweep_trash(false)?;
@@ -5471,5 +5480,27 @@ mod tests {
         repo.unregister(&ws).unwrap();
         assert!(ws.join("work.txt").exists());
         assert!(git::run(&ws, &["status"]).is_ok(), "still registered");
+    }
+
+    #[test]
+    fn parallel_drops_never_delete_the_last_branch_of_a_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        for round in 0..8 {
+            let msg = format!("round {round}");
+            let args = ["commit-tree", "-p", "main", "-m", &msg, "main^{tree}"];
+            let commit = git::line(&repo.root, &args).unwrap();
+            let names: Vec<String> = (0..6).map(|i| format!("r{round}-{i}")).collect();
+            for n in &names {
+                plain_workspace(&repo, n, n, &commit);
+            }
+            std::thread::scope(|s| {
+                for n in &names {
+                    s.spawn(|| repo.drop(n).unwrap());
+                }
+            });
+            let left = names.iter().filter(|n| repo.branch_tip(n).is_some());
+            assert_eq!(left.count(), 1, "round {round}");
+        }
     }
 }
