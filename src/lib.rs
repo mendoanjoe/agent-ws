@@ -1294,9 +1294,12 @@ impl Repo {
         // The workspace exists from here on; a failure removes it again so
         // that a spawn either fully happens or leaves nothing. Keep state as
         // `creating` until branch checkout and post_spawn hooks finish.
+        let mut made_at = None;
         let mut finish = || -> Result<()> {
             if let Some(b) = &opts.branch {
+                let head = git::line(&meta.path, &["rev-parse", "HEAD"])?;
                 git::run(&meta.path, &["switch", "-q", "-c", b])?;
+                made_at = Some(head);
             }
             self.run_hooks("post_spawn", &hooks, &meta)?;
             meta.state = ready();
@@ -1306,9 +1309,11 @@ impl Repo {
             Ok(())
         };
         if let Err(e) = finish() {
+            // Only a branch this spawn made, and nothing was committed to.
+            let branch = std::mem::take(&mut meta.branch);
             let _ = self.drop_meta(&meta);
-            if let Some(b) = &opts.branch {
-                let _ = git::run(&self.root, &["branch", "-q", "-D", b]);
+            if made_at.is_some() && self.branch_tip(&branch) == made_at {
+                let _ = git::run(&self.root, &["branch", "-q", "-D", &branch]);
             }
             return Err(e.context(format!("spawn of {:?} undone", opts.name)));
         }
@@ -1490,6 +1495,36 @@ impl Repo {
             ],
         )
         .ok()
+    }
+
+    /// Whether another branch, a remote branch or a tag also holds the tip
+    /// of `branch`, so that deleting it loses no commit.
+    fn held_elsewhere(&self, branch: &str) -> bool {
+        git::line(
+            &self.root,
+            &[
+                "rev-list",
+                "-1",
+                &format!("refs/heads/{branch}"),
+                "--not",
+                &format!("--exclude={branch}"),
+                "--branches",
+                "--remotes",
+                "--tags",
+            ],
+        )
+        .is_ok_and(|commit| commit.is_empty())
+    }
+
+    /// Delete `branch` unless it alone holds its commit. Check and delete
+    /// share a lock, or parallel drops of two branches on one commit would
+    /// each count on the other.
+    fn delete_held_branch(&self, branch: &str) {
+        if let Ok(_lock) = lock_file(&self.dir.join("worktrees.lock"))
+            && self.held_elsewhere(branch)
+        {
+            let _ = git::run(&self.root, &["branch", "-q", "-D", branch]);
+        }
     }
 
     fn try_claim_entry(
@@ -1978,7 +2013,60 @@ impl Repo {
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ws");
         self.trash_path(path, name)?;
-        self.worktree(&["prune"])?;
+        self.unregister(path)
+    }
+
+    /// Forget the worktree registration of `path`, whose folder is gone. Not
+    /// `git worktree prune`: that also forgets every other worktree whose
+    /// folder is missing right now, such as one on an unplugged disk.
+    fn unregister(&self, path: &Path) -> Result<()> {
+        // One lock for all steps; `git worktree add` waits for it too, and
+        // `remove --force` would delete a folder that is there again.
+        let _lock = lock_file(&self.dir.join("worktrees.lock"))?;
+        if path.symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        // Git lists real paths; the folder itself is no longer there to resolve.
+        let real = match (path.parent().map(Path::canonicalize), path.file_name()) {
+            (Some(Ok(dir)), Some(name)) => dir.join(name),
+            _ => path.to_path_buf(),
+        };
+        let real = real.to_string_lossy();
+        let list = git::run(&self.root, &["worktree", "list", "--porcelain"])?;
+        let registered = list.split("\n\n").any(|entry| {
+            let mut lines = entry.lines();
+            lines.next().and_then(|l| l.strip_prefix("worktree ")) == Some(&*real)
+                // A locked one stays registered, as with `prune`.
+                && !lines.any(|l| l == "locked" || l.starts_with("locked "))
+        });
+        if registered {
+            git::run(&self.root, &["worktree", "remove", "--force", &real])?;
+        }
+        Ok(())
+    }
+
+    /// Forget the registrations of workspace folders that are gone and that
+    /// no record names; they would block a new spawn of the same name.
+    /// Worktrees outside `ws` are not ours to forget.
+    fn unregister_lost(&self) -> Result<()> {
+        let ws = self.dir.join("ws");
+        let real = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+        let list = self.worktree(&["list", "--porcelain"])?;
+        // Read after the list: a spawn writes its record before it registers.
+        let refs = self.referenced();
+        for line in list.lines() {
+            let Some(name) = line
+                .strip_prefix("worktree ")
+                .and_then(|p| Path::new(p).strip_prefix(&real).ok())
+            else {
+                continue;
+            };
+            let path = ws.join(name);
+            if self.owns(&path) && !refs.contains(&path) {
+                // Does nothing while the folder exists.
+                self.unregister(&path)?;
+            }
+        }
         Ok(())
     }
 
@@ -2007,8 +2095,8 @@ impl Repo {
     }
 
     /// Run `git worktree <args>` in the source repository, one agent-ws
-    /// process at a time. `prune` deletes `.git/worktrees` once it is empty,
-    /// and Git 2.56 dies with "Invalid path" when a parallel prune or `add`
+    /// process at a time. `remove` deletes `.git/worktrees` once it is empty,
+    /// and Git 2.56 dies with "Invalid path" when a parallel `remove` or `add`
     /// is still using it, so parallel lands and drops failed after doing
     /// their work. The `flock` goes away with the process, so a crash cannot
     /// leave it held.
@@ -2272,7 +2360,7 @@ impl Repo {
             self.sweep_leftovers();
         }
         if !dry_run && self.dir.exists() {
-            self.worktree(&["prune"])?;
+            self.unregister_lost()?;
         }
         report.orphans.sort();
         report.adopted.sort();
@@ -2760,6 +2848,7 @@ impl Repo {
             let own_branch = || {
                 if !m.branch.is_empty()
                     && self.branch_tip(&m.branch).as_deref() == Some(head.as_str())
+                    && self.held_elsewhere(&m.branch)
                 {
                     m.branch.clone()
                 } else {
@@ -2830,7 +2919,7 @@ impl Repo {
             for p in &pruned {
                 self.drop(&p.name)?;
                 if !p.branch.is_empty() {
-                    let _ = git::run(&self.root, &["branch", "-q", "-D", &p.branch]);
+                    self.delete_held_branch(&p.branch);
                 }
             }
             if clear_pool {
@@ -3462,6 +3551,9 @@ impl Repo {
     }
 
     fn drop_meta(&self, m: &Meta) -> Result<()> {
+        // Whoever removed the folder without agent-ws also decided about the
+        // branch, so one that is still there was kept on purpose.
+        let had_folder = m.path.symlink_metadata().is_ok();
         self.discard(&m.path)?;
         std::fs::remove_file(self.meta_path(&m.name))?;
         let _ = std::fs::remove_file(self.run_path(&m.name));
@@ -3470,9 +3562,13 @@ impl Repo {
         if snaps_dir.exists() {
             let _ = self.trash_path(&snaps_dir, &format!("snaps-{}", m.name));
         }
-        // The branch `spawn --branch` made holds nothing until it moves.
-        if !m.branch.is_empty() && self.branch_tip(&m.branch).as_deref() == Some(m.base.as_str()) {
-            let _ = git::run(&self.root, &["branch", "-q", "-D", &m.branch]);
+        // The branch `spawn --branch` made holds nothing until it moves,
+        // unless the branch it started from is gone.
+        if had_folder
+            && !m.branch.is_empty()
+            && self.branch_tip(&m.branch).as_deref() == Some(m.base.as_str())
+        {
+            self.delete_held_branch(&m.branch);
         }
         // Finish deletes that an earlier killed process left in the trash.
         self.sweep_trash(false)?;
@@ -5314,5 +5410,197 @@ mod tests {
         assert!(p.kept.iter().any(|k| k.name == "dirty"));
         assert!(p.kept.iter().any(|k| k.name == "small"));
         assert!(small.path.exists() && dirty.path.exists());
+    }
+
+    /// A workspace on its own new branch at `base`, made with plain Git so
+    /// that it needs no reflinks.
+    fn plain_workspace(repo: &Repo, name: &str, branch: &str, base: &str) -> PathBuf {
+        let path = repo.dir.join("ws").join(name);
+        let p = path.to_str().unwrap();
+        git::run(
+            &repo.root,
+            &["worktree", "add", "-q", "-b", branch, p, base],
+        )
+        .unwrap();
+        let base = git::line(&path, &["rev-parse", "HEAD"]).unwrap();
+        repo.adopt(name, &path, &base).unwrap();
+        let mut m = repo.meta(name).unwrap();
+        m.branch = branch.into();
+        write_record(&repo.meta_path(name), &m, false).unwrap();
+        path
+    }
+
+    #[test]
+    fn drop_unregisters_only_its_own_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        // A worktree of the user on a disk that is not mounted right now.
+        let disk = repo.root.with_file_name("disk");
+        let unplugged = repo.root.with_file_name("unplugged");
+        let p = disk.to_str().unwrap();
+        git::run(&repo.root, &["worktree", "add", "-q", "-b", "other", p]).unwrap();
+        std::fs::rename(&disk, &unplugged).unwrap();
+        plain_workspace(&repo, "w1", "b1", "main");
+        // Its folder is already gone, but Git still lists it.
+        let w2 = plain_workspace(&repo, "w2", "b2", "main");
+        std::fs::remove_dir_all(w2).unwrap();
+
+        repo.drop("w1").unwrap();
+        repo.drop("w2").unwrap();
+        let list = git::run(&repo.root, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!list.contains("/ws/w"), "{list}");
+        assert!(list.contains(&format!("worktree {p}\n")), "{list}");
+        std::fs::rename(&unplugged, &disk).unwrap();
+        assert_eq!(
+            git::line(&disk, &["branch", "--show-current"]).unwrap(),
+            "other"
+        );
+    }
+
+    #[test]
+    fn drop_keeps_branches_somebody_may_still_need() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        // Nothing on it that `main` lacks: goes with the workspace.
+        plain_workspace(&repo, "w1", "empty", "main");
+        repo.drop("w1").unwrap();
+        assert_eq!(repo.branch_tip("empty"), None);
+
+        // Somebody removed the checkout and kept the branch.
+        for name in ["w2", "w3"] {
+            let ws = plain_workspace(&repo, name, &format!("kept-{name}"), "main");
+            let ws = ws.to_str().unwrap();
+            git::run(&repo.root, &["worktree", "remove", "--force", ws]).unwrap();
+        }
+        repo.drop("w2").unwrap();
+        assert!(repo.branch_tip("kept-w2").is_some());
+        assert_eq!(repo.gc(false).unwrap().missing, ["w3"]);
+        assert!(repo.branch_tip("kept-w3").is_some());
+
+        // Stacked on a branch that is gone: these two alone hold its commit.
+        let args = ["commit-tree", "-p", "main", "-m", "parent", "main^{tree}"];
+        let parent = git::line(&repo.root, &args).unwrap();
+        plain_workspace(&repo, "w4", "stacked-a", &parent);
+        plain_workspace(&repo, "w5", "stacked-b", &parent);
+        repo.drop("w4").unwrap();
+        assert_eq!(repo.branch_tip("stacked-a"), None, "stacked-b has it too");
+        repo.drop("w5").unwrap();
+        assert_eq!(repo.branch_tip("stacked-b").as_ref(), Some(&parent));
+
+        // `prune` drops an unused workspace, but keeps such a branch as well.
+        plain_workspace(&repo, "w6", "stacked-c", &parent);
+        git::run(&repo.root, &["branch", "-q", "-D", "stacked-b"]).unwrap();
+        let p = repo
+            .prune(&PruneOpts {
+                base: Some("main".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(p.pruned[0].name, "w6");
+        assert_eq!(p.pruned[0].branch, "", "the report says it stays");
+        assert_eq!(repo.branch_tip("stacked-c"), Some(parent));
+    }
+
+    #[test]
+    fn unregister_leaves_an_existing_folder_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        let ws = plain_workspace(&repo, "w1", "b1", "main");
+        std::fs::write(ws.join("work.txt"), "work\n").unwrap();
+        repo.unregister(&ws).unwrap();
+        assert!(ws.join("work.txt").exists());
+        assert!(git::run(&ws, &["status"]).is_ok(), "still registered");
+    }
+
+    #[test]
+    fn parallel_drops_never_delete_the_last_branch_of_a_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = test_repo(tmp.path());
+        for round in 0..8 {
+            let msg = format!("round {round}");
+            let args = ["commit-tree", "-p", "main", "-m", &msg, "main^{tree}"];
+            let commit = git::line(&repo.root, &args).unwrap();
+            let names: Vec<String> = (0..6).map(|i| format!("r{round}-{i}")).collect();
+            for n in &names {
+                plain_workspace(&repo, n, n, &commit);
+            }
+            std::thread::scope(|s| {
+                for n in &names {
+                    s.spawn(|| repo.drop(n).unwrap());
+                }
+            });
+            let left = names.iter().filter(|n| repo.branch_tip(n).is_some());
+            assert_eq!(left.count(), 1, "round {round}");
+        }
+    }
+
+    /// A repository with only a symlink, so that `spawn` needs no reflinks.
+    fn symlink_repo(tmp: &Path) -> Repo {
+        let repo = test_repo(tmp);
+        git::run(&repo.root, &["rm", "-q", "a.txt"]).unwrap();
+        std::os::unix::fs::symlink("nowhere", repo.root.join("link")).unwrap();
+        git::run(&repo.root, &["add", "link"]).unwrap();
+        git::run(&repo.root, &["commit", "-q", "-m", "link"]).unwrap();
+        repo
+    }
+
+    #[test]
+    fn failed_spawn_deletes_only_the_unmoved_branch_it_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = symlink_repo(tmp.path());
+        let mut fail = |hook: &str, name: &str| {
+            repo.config.hooks = Some(config::Hooks {
+                post_spawn: vec![hook.into()],
+                ..Default::default()
+            });
+            repo.trust().unwrap();
+            let err = repo.spawn(&SpawnOpts {
+                name: name.into(),
+                branch: Some(name.into()),
+                ..Default::default()
+            });
+            assert!(format!("{:#}", err.err().unwrap()).contains("undone"));
+            assert!(!repo.meta_path(name).exists());
+            repo.branch_tip(name)
+        };
+        assert_eq!(fail("exit 1", "unmoved"), None);
+        let moved = fail("git commit -q --allow-empty -m hook; exit 1", "moved");
+        assert!(moved.is_some(), "the hook's commit is on it");
+
+        use std::os::unix::fs::PermissionsExt;
+        // Somebody makes the branch after `spawn` checked that it is free.
+        let git_dir = tmp.path().join("repo/.git");
+        let hook = git_dir.join("hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let heads = git_dir.join("refs/heads").display().to_string();
+        let script = format!("#!/bin/sh\nrm \"$0\"; cp '{heads}/main' '{heads}/taken'\n");
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let taken = fail("exit 1", "taken");
+        assert!(taken.is_some(), "not made by this spawn");
+    }
+
+    #[test]
+    fn gc_unregisters_lost_workspaces_but_no_other_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = symlink_repo(tmp.path());
+        let disk = repo.root.with_file_name("disk");
+        let unplugged = repo.root.with_file_name("unplugged");
+        let p = disk.to_str().unwrap();
+        git::run(&repo.root, &["worktree", "add", "-q", "-b", "other", p]).unwrap();
+        std::fs::rename(&disk, &unplugged).unwrap();
+        // A corrupt record of a missing folder: only Git still knows the path.
+        let ws = plain_workspace(&repo, "w1", "b1", "main");
+        std::fs::remove_dir_all(ws).unwrap();
+        std::fs::write(repo.meta_path("w1"), "{").unwrap();
+
+        assert_eq!(repo.gc(false).unwrap().corrupt, ["w1"]);
+        let spawn = repo.spawn(&SpawnOpts {
+            name: "w1".into(),
+            ..Default::default()
+        });
+        assert!(spawn.is_ok(), "{:#}", spawn.err().unwrap());
+        std::fs::rename(&unplugged, &disk).unwrap();
+        assert!(git::run(&disk, &["status"]).is_ok(), "still registered");
     }
 }

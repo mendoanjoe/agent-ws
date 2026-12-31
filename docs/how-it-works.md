@@ -320,7 +320,12 @@ atomically via temp file + `sync_all` + `rename`.
   to commit.
 - `drop` renames the tree into `.trash` and deletes it with a background
   `rm -rf` in its own process group, so closing the terminal does not stop
-  it. Each `drop` restarts deletes older than 10 minutes.
+  it. Each `drop` restarts deletes older than 10 minutes. `drop` and `gc`
+  unregister only their own worktrees; others whose folder is missing, for
+  example on an unplugged disk, stay registered. The branch `spawn --branch` made goes with
+  the workspace only while it never moved and another branch, remote branch or
+  tag holds its commit. It stays when the folder was already gone: whoever
+  removed that kept the branch. Delete it with `git branch -D`.
 - Spawning stops below 2 GB of free disk (configurable) and warns below
   10 GB, from 20 workspaces (`warn_workspaces`), or when total private disk use
   exceeds `max_private_gb`.
@@ -387,15 +392,16 @@ branch too. Dropping goes through `drop`.
 The current directories come from `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on
 macOS and `/proc/<pid>/cwd` on Linux, for every process of the user. A
 workspace on its own branch loses that branch with it when the branch is
-merged or never moved.
+merged or never moved, and another branch, remote branch or tag holds its
+commit.
 
 ## Many agents at once
 
 - Spawn, land, drop and pool fills are safe in parallel. A spawn claims its
   name with an atomic temp-file + `hard_link` create before any work, so
-  same-name spawns have exactly one winner. `git worktree add` and `git
-  worktree prune` take turns (`flock` on `worktrees.lock`): `prune` deletes
-  `.git/worktrees` once it is empty, and a parallel prune or add would then
+  same-name spawns have exactly one winner. `git worktree add` and
+  `remove` take turns (`flock` on `worktrees.lock`): `remove` deletes
+  `.git/worktrees` once it is empty, and a parallel remove or add would then
   fail.
 - Records of work in progress store the pid and the process start time.
   `gc` removes spawns, pool fills and pool claims whose process died
@@ -432,7 +438,7 @@ tmp/                     index copies for snapshots and staging dirs, cleaned af
 .trash/                  trees being deleted in the background
 pool.json, pool.lock     pool target and fill lock
 slots.lock               port slot assignment
-worktrees.lock           git worktree add and prune take turns
+worktrees.lock           git worktree add and remove take turns
 trusted-hooks.json       the hooks `agent-ws trust` approved
 auto-prune.stamp         when the background prune last ran
 ```
